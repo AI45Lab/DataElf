@@ -12,9 +12,9 @@ from dataelf.ontology.graph.store import write_json
 from .contracts import POLICY_VERSION
 
 
-def validate_submission(workspace, contract, spec):
+def validate_submission(workspace, contract, spec, *, service_workspace=None):
     from dataelf.discovery.domain_services import services
-    return services(spec).validate_submission(workspace, contract, spec)
+    return services({"workspace": str(service_workspace or workspace), "spec": spec}).validate_submission(workspace, contract, spec)
 
 
 def selected_files(workspace, graph_root=None, graph_refs=(), *, folders):
@@ -57,7 +57,7 @@ def _freeze(context, idempotency_key, response_path=None, graph_refs=None):
           for ref in (graph_refs if graph_refs is not None else context.get('graph_refs',[]))]
     if refs and not context.get('graph_root'):raise ValueError('No graph service supplied')
     from dataelf.discovery.domain_services import services
-    files=selected_files(workspace,context.get('graph_root'),refs,folders=services(context['spec']).submission_dirs)
+    files=selected_files(workspace,context.get('graph_root'),refs,folders=services(context).submission_dirs)
     for relative,expected in context.get('protected_hashes',{}).items():
         if files.get(relative)!=expected:raise ValueError('Previously frozen evidence changed: '+relative)
     response=None
@@ -78,7 +78,7 @@ def _freeze(context, idempotency_key, response_path=None, graph_refs=None):
             source=workspace/relative;target=staging/'files'/relative;target.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(source,target)
             if file_hash(target)!=expected or file_hash(source)!=expected:raise ValueError('File changed while freezing: '+relative)
-        validate_submission(staging/'files',contract,context['spec'])
+        validate_submission(staging/'files',contract,context['spec'],service_workspace=workspace)
         submission={**body,'submission_id':ident,'submission_hash':binding,
                     'parent_submission':context.get('parent_submission'),'idempotency_key':idempotency_key}
         write_json(staging/'manifest.json',submission)
@@ -110,12 +110,13 @@ def install(workspace, submission, decision, *, reviewer_evidence=None):
         for relative,expected in reviewer_evidence.items():
             if file_hash(resolve_workspace_path(workspace,relative))!=expected:raise ValueError('Reviewer evidence changed')
     contract=OutputContract.model_validate(submission['contract'])
-    validate_submission(snapshot,contract,submission['spec'])
+    validate_submission(snapshot,contract,submission['spec'],service_workspace=workspace)
     # All roles have stopped. Replace from approved bytes; a crash cannot mark
     # the job completed until every installed file hash is rechecked.
+    from dataelf.discovery.domain_services import services
+    writable_dirs = services({'workspace': str(workspace), 'spec': submission['spec']}).writable_dirs
     for relative in submission['files']:
-        from dataelf.discovery.domain_services import services
-        if not any(relative.startswith(folder.rstrip('/') + '/') for folder in services(submission['spec']).writable_dirs):continue
+        if not any(relative.startswith(folder.rstrip('/') + '/') for folder in writable_dirs):continue
         target=workspace/relative;temporary=target.with_name('.'+target.name+'.approved')
         shutil.copyfile(snapshot/relative,temporary);temporary.replace(target)
     verify(workspace,submission,live=True)

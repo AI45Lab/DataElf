@@ -8,6 +8,8 @@ class AIIndexServices:
     evidence = staticmethod(EvidenceCatalog)
     source_schemas = staticmethod(skill_tools.schemas)
     source_dispatch = staticmethod(skill_tools.dispatch)
+    source_readers = ("ai_index_read", "ai_index_sources", "ai_index_skill")
+    source_writers = ("ai_index_query", "ai_index_register")
     descriptions = staticmethod(role_prompts.descriptions)
     compose = staticmethod(role_prompts.compose)
     input_manifest = staticmethod(role_prompts.input_manifest)

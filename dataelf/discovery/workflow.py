@@ -92,7 +92,8 @@ def run_selected_job(
             spec = JobSpec.model_validate(normalized.model_dump())
             execute = execution_flow(spec, plugin.manifest)
             from .domain_services import bind
-            bind(workspace, spec.domain)
+            bind(workspace, spec.domain, agent_services=plugin.manifest.agent_services,
+                 registry=domain_registry, injected=injected_plugin)
             job.spec = spec
             job.context["audit_dirs"] = list(plugin.manifest.audit_dirs)
             prepare_workspace(workspace, spec)
