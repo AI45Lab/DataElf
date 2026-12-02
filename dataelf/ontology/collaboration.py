@@ -11,7 +11,7 @@ import shutil
 import uuid
 from datetime import datetime,timezone
 
-from dataelf.discovery.artifacts import resolve_workspace_path
+from dataelf.discovery.artifacts import resolve_business_path, resolve_workspace_path
 from .sources import digest, file_hash, select
 from .graph.store import write_json
 
@@ -67,14 +67,14 @@ class ReviewLedger:
             from dataelf.discovery.domain_services import services
             directories = services(context).writable_dirs
             for relative in paths:
-                path = resolve_workspace_path(self.workspace, relative)
+                path = resolve_business_path(self.workspace, relative)
                 if not any(Path(relative).is_relative_to(folder) for folder in directories):
                     raise ValueError('Review object must be a report or supporting analysis file')
                 files[relative] = file_hash(path)
         else: raise ValueError('Unsupported local review object')
         for ref in evidence:
             relative, sep, pointer = ref.partition('#')
-            path = resolve_workspace_path(self.workspace, relative)
+            path = resolve_business_path(self.workspace, relative)
             if not sep or (pointer and not select(json.loads(path.read_text()), pointer)):
                 raise ValueError('Evidence must resolve to file#pointer')
             files[relative] = file_hash(path)
@@ -96,8 +96,8 @@ class ReviewLedger:
             folder = self.root / 'requests' / ident
             snapshot = folder / 'files'; snapshot.mkdir(parents=True)
             for relative, expected in files.items():
-                source = resolve_workspace_path(self.workspace, relative)
-                target = snapshot / relative; target.parent.mkdir(parents=True, exist_ok=True)
+                source = resolve_business_path(self.workspace, relative)
+                target = resolve_workspace_path(snapshot, relative); target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
                 if file_hash(target) != expected or file_hash(source) != expected:
                     raise ValueError('Review dependency changed while freezing')
@@ -196,14 +196,15 @@ class ReviewLedger:
     def dependency(self,context,relative):
         scratch=relative.startswith('scratch/')
         root=Path(context.get('review_scratch') or self.root/'scratch') if scratch else Path(context.get('review_snapshot') or self.workspace)
-        path=resolve_workspace_path(root,relative[len('scratch/'):] if scratch else relative)
+        path=resolve_business_path(root,relative[len('scratch/'):] if scratch else relative,
+                                   workspace_root=root.resolve()==self.workspace)
         if not path.is_file() and not scratch:
             from dataelf.discovery.domain_services import evidence as EvidenceCatalog
             catalog=EvidenceCatalog(self.workspace);rows=catalog.records()
             allowed={r['response_file'] for r in rows}|{str((catalog.root/r['query_id']/'record.json').relative_to(self.workspace)) for r in rows}
             if relative not in allowed:raise ValueError('Check dependency is outside review visibility')
             catalog.verify([r for r in rows if relative==r['response_file']])
-            path=resolve_workspace_path(self.workspace,relative)
+            path=resolve_business_path(self.workspace,relative)
         if not path.is_file():raise ValueError('Review dependency does not exist: '+relative)
         return path
 

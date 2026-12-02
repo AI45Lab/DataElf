@@ -12,7 +12,7 @@ export function deliveryInstruction(role:string,artifacts:any) {
   'No substantive component has been saved. Save modeling content supported by the evidence already available as an editable draft; retain unresolved associations as open questions. If a save is blocked, identify the concrete missing evidence or interface blocker.';
  return 'This stage has entered its delivery reserve. '+action+' Saving is not validation or publication. Local trials, full validation, independent review and publication have separate states; all final conditions remain required. Preserve recoverable work and specific blockers if completion is impossible.';
 }
-export function installDelivery(pi:any,task:any,directory:string,backend:any,ended:()=>boolean,stop:(detail:any,ctx:any)=>void) {
+export function installDelivery(pi:any,task:any,directory:string,backend:any,ended:()=>boolean,stop:(error:unknown,ctx:any)=>void) {
  const enabled=!!task.delivery?.enabled;
  const monitor=enabled || task.execution_policy==='unbounded';
  let timer:any,grace:any,firstTimer:any,boundaryRequest=false,generating=false,generation=0,inTool=0,phase='',notice='',artifacts:any;
@@ -44,10 +44,10 @@ export function installDelivery(pi:any,task:any,directory:string,backend:any,end
     if(!result.interrupt || ended() || generation!==current || !generating || inTool || existsSync(join(directory,'submission.json')))return;
     await delivered('closing_interrupted');
     if(ended() || existsSync(join(directory,'submission.json')))return;
-    stop({code:'ONTOLOGY_CLOSING_INTERRUPT',target:'control',issues:[{
+    stop(new Error(JSON.stringify({code:'ONTOLOGY_CLOSING_INTERRUPT',target:'control',issues:[{
      message:'Continuous generation crossed the closing reserve; unfinished arguments were discarded. Saved artifacts retained for one bounded closing session.',
-     recoverable:true,reason:'internal_closing',session_deadline_monotonic:task.session_deadline_monotonic}]},ctx);
-   }catch(error:any){stop({code:'ONTOLOGY_CONTROL_ERROR',target:'control',issues:[{message:String(error),recoverable:false}]},ctx);}
+     recoverable:true,reason:'internal_closing',session_deadline_monotonic:task.session_deadline_monotonic}]})),ctx);
+   }catch(error){stop(error,ctx);}
   },1000*task.delivery.stream_grace_seconds);
   grace.unref?.();
  }
@@ -64,12 +64,12 @@ export function installDelivery(pi:any,task:any,directory:string,backend:any,end
       if(!state.first_artifact_feedback || ended())return;
       pi.sendMessage({customType:'ontology-first-artifact',content:text(state.budget,undefined,state.first_artifact_feedback),display:false},{deliverAs:'steer'});
       await delivered('first_artifact_queued',state.first_artifact_feedback.id);
-     }catch(error:any){stop({code:'ONTOLOGY_CONTROL_ERROR',target:'control',issues:[{message:String(error),recoverable:false}]},ctx);}
+     }catch(error){stop(error,ctx);}
     },1000*Math.max(0,(task.delivery.first_artifact_notice_seconds ?? 180)-(value.first_artifact?.elapsed_seconds || 0)));
     firstTimer.unref?.();
    }
    if(budget.internal_interrupt_available && budget.effective_seconds_remaining!=null) {
-    timer=setTimeout(()=>closing(ctx).catch((error:any)=>stop({code:'ONTOLOGY_CONTROL_ERROR',target:'control',issues:[{message:String(error),recoverable:false}]},ctx)),
+    timer=setTimeout(()=>closing(ctx).catch(error=>stop(error,ctx)),
      1000*Math.max(0,budget.effective_seconds_remaining-task.delivery.closing_reserve_seconds));
     timer.unref?.();
    }

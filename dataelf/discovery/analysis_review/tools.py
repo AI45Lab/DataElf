@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from dataelf.ontology.graph.store import write_json
-from dataelf.discovery.artifacts import resolve_workspace_path
+from dataelf.discovery.artifacts import resolve_business_path, resolve_workspace_path, workspace_files
 from .contracts import ReviewDecision, check_decision
 from dataelf.ontology.tool_results import control_event
 from dataelf.ontology.recovery_contract import review_summary
@@ -138,7 +138,9 @@ def dispatch(context_path,name,args):
     if name=='analysis_inspect':
         resource=args['resource'];offset=args.get('offset',0);limit=args.get('limit',30)
         if resource=='files':
-            paths=sorted(str(p.relative_to(root)) for p in root.rglob('*') if p.is_file())
+            root = root.resolve()
+            files = workspace_files(root, business=True, workspace_root=root == workspace)
+            paths = sorted(str(p.relative_to(root)) for p in files)
             result={'paths':paths[offset:offset+limit],'total':len(paths)}
             if offset+limit<len(paths):result['next_request']={'tool':name,'arguments':{**args,'offset':offset+limit,'limit':limit}}
             return result
@@ -161,7 +163,7 @@ def dispatch(context_path,name,args):
         is_scratch=role=='reviewer' and args['path'].startswith('scratch/')
         read_root=scratch_root if is_scratch else root
         relative=args['path'][len('scratch/'):] if is_scratch else args['path']
-        path=resolve_workspace_path(read_root,relative)
+        path=resolve_business_path(read_root,relative,workspace_root=read_root.resolve()==workspace)
         if modern and role=='reviewer' and not path.is_file() and not is_scratch:
             from dataelf.discovery.domain_services import evidence as EvidenceCatalog
             from dataelf.ontology.collaboration import ReviewLedger

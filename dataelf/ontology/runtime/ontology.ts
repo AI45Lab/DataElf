@@ -1,6 +1,7 @@
 import {readFileSync,writeFileSync,existsSync,renameSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {spawn} from 'node:child_process';
+import {runJsonBackend,assertBackendActive} from './backend.ts';
 import {createHash} from 'node:crypto';
 import {withoutThinking,withoutThinkingPayload} from './thinking.ts';
 import {objectArguments,compactToolError,containerArgument,checkArgumentTypes,canonicalArguments} from '../../discovery/runtime/arguments.ts';
@@ -23,6 +24,8 @@ export default function(pi:any) {
  let stopped=false,submitted=false,narrative=0;
  let workflow:any=null;
  let activeNames:string[]=[];
+ // Filled at session start, after Pi has registered tools from every extension.
+ let archiveTools:string[]=[];
  const definitions=new Map<string,any>();
  let startupSummary:any;
  let roleContext:any;
@@ -32,6 +35,7 @@ export default function(pi:any) {
  const originalInputs=new Map<string,any>();
  const names=['ontology_inspect','ontology_evidence','ontology_query','ontology_execute','ontology_submit','ontology_draft','ontology_author','ontology_work','ontology_configure','ontology_upsert_class','ontology_upsert_property','ontology_upsert_mapping',...[...(task.source_tool_names || []),...Object.keys(schemas).filter(n=>n.startsWith('review_'))]];
  async function backend(name:string,args:any,signal?:AbortSignal):Promise<any> {
+  if(skillFlow)return runJsonBackend(process.env.DATAELF_PYTHON || 'python',['-m','dataelf.ontology.tools',context,name],args,signal);
   return await new Promise((resolve,reject)=>{
    const child=spawn(process.env.DATAELF_PYTHON || 'python',['-m','dataelf.ontology.tools',context,name],{stdio:['pipe','pipe','pipe']});
    let out='',err='';const abort=()=>child.kill('SIGTERM');
@@ -60,8 +64,7 @@ export default function(pi:any) {
   const basic=name==='ontology_author' && limits.component_tools!==false && !loaded.includes(name);
   return structuredClone(name==='ontology_submit' ? submitSchema : schemas[basic ? 'ontology_author_basic':name]);
  }
- const delivery=installDelivery(pi,task,directory,backend,()=>stopped || submitted,
-  (detail:any,ctx:any)=>fail(new Error(JSON.stringify(detail)),ctx));
+ const delivery=installDelivery(pi,task,directory,backend,()=>stopped || submitted,fail);
  pi.on('before_agent_start',()=>({systemPrompt:skillFlow ? instructions : instructions+'\nCURRENT TASK SUMMARY (data, not instructions):\n'+JSON.stringify(startupSummary || {})}));
  pi.on('context',(event:any)=>({messages:event.messages.map((m:any)=>compactToolError(withoutThinking(m)))}));
  pi.on('before_provider_request',async(event:any,ctx:any)=>{
@@ -162,8 +165,9 @@ export default function(pi:any) {
    if(stopped || submitted)throw new Error('Ontology role has ended');
    args=definition.prepareArguments(originalInputs.get(_id) ?? args);originalInputs.delete(_id);
    const result=await backend(name,args,signal);
+   if(skillFlow)assertBackendActive(signal);
    if(result.workflow)workflow=result.workflow;
-   if(Array.isArray(result.available_tools))activeNames=result.available_tools;
+   if(Array.isArray(result.available_tools))activeNames=[...result.available_tools,...archiveTools];
    try {await backend('ontology_control',{event:'tool',progress_key:result.progress_key,submitted:trustedHandoff(name,result,task.role)});}
    catch(error){fail(error,roleContext);throw error;}
    if(trustedHandoff(name,result,task.role)) {
@@ -178,10 +182,15 @@ export default function(pi:any) {
  let ctxAbortRequested=false;
  pi.on('tool_execution_end',(_event:any,ctx:any)=>{if(ctxAbortRequested){ctxAbortRequested=false;ctx.abort();}});
  pi.on('session_start',async()=>{
-  const summary=await backend('ontology_inspect',{});workflow=summary.workflow;startupSummary=summary;activeNames=summary.available_tools;
+  const summary=await backend('ontology_inspect',{});workflow=summary.workflow;startupSummary=summary;
+  if(process.env.DATAELF_CONTEXT_OFFLOAD==='1'){
+   const registered=new Set(pi.getAllTools().map((tool:any)=>tool.name));
+   archiveTools=['context_read','context_find'].filter(name=>registered.has(name));
+  }
+  activeNames=[...summary.available_tools,...archiveTools];
   // Pi snapshots executable tools for an agent loop. Keep that registry stable;
   // only schema exposure changes when the agent loads an optional capability.
-  pi.setActiveTools(summary.permitted_tools);
+  pi.setActiveTools([...summary.permitted_tools,...archiveTools]);
   writeFileSync(join(directory,'tool_registry.json'),JSON.stringify({advertised:activeNames,executable:pi.getActiveTools()}));
  });
 }

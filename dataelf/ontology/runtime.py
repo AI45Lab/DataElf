@@ -44,6 +44,10 @@ class PiOntologyAgent:
         self.runtime_env = runtime_env or {}
         self.agent_resources = agent_resources
 
+    @property
+    def context_env_layers(self):
+        return self.config.env, self.runtime_env
+
     def __call__(self, role, context, directory: Path, role_config):
         binary = configured_binary(self.config)
         if binary is None:
@@ -52,6 +56,7 @@ class PiOntologyAgent:
         context_path = directory / "context.json"
         context={**context,'role':role,'authoring_protocol':'autonomous',
             'control_limits':role_config.model_dump(mode='json')}
+        diagnostic_attempted = bool(context.pop('_diagnostic_log_attempted', False))
         unbounded=context.get('execution_policy')=='unbounded'
         if unbounded:
             context.update(session_deadline_monotonic=None,deadline_monotonic=None,max_llm_requests=None,max_llm_tokens=None,delivery={**context.get('delivery',{}),'enabled':False,'component_delivery_boundary':False})
@@ -115,6 +120,10 @@ class PiOntologyAgent:
             context['source_tool_names'] = list(source_schemas(role, context))
             write_json(context_path, context)
         write_json(directory / "tool_schemas.json",tool_schemas)
+        from dataelf.context.launch import activate_role, prompt_registry, configure, EXTENSION, TOOLS
+        activation = activate_role(context, *self.context_env_layers, context_path=context_path,
+                                   diagnostic_attempted=diagnostic_attempted)
+        options = activation.options
         (directory / "authoring.md").write_text(authoring_guidance(role, schema.model_json_schema(), role_config.max_submission_failures,author_interface=role_config.author_interface,execution_policy=context.get('execution_policy','bounded')), encoding="utf-8")
         prompt_path = directory / "prompt.md"
         prompt_path.write_text(task_message(role), encoding="utf-8")
@@ -129,10 +138,12 @@ class PiOntologyAgent:
                 composed['live_artifacts']['working_draft']['read']={'tool':'ontology_inspect','arguments':{'resource':'draft'}}
             role_name='ontology_reviewer' if role.endswith('reviewer') else 'ontology_author'
             active=available_tools(context,directory)
-            system,task=compose(role_name,composed,active)
+            visible = prompt_registry({n:tool_schemas.get(n) for n in active}, options)
+            composed['result_offload_enabled'] = options.result_offload_enabled
+            system,task=compose(role_name,composed,visible)
             (directory/'authoring.md').write_text(system)
             prompt_path.write_text(task)
-            write_json(directory/'composed_input.json',input_manifest(role_name,system,task,{n:tool_schemas.get(n) for n in active},context))
+            write_json(directory/'composed_input.json',input_manifest(role_name,system,task,visible,composed))
             write_json(directory/'tool_descriptions.json',descriptions(context))
         from .guidance import PROMPT_VERSION
         from .sources import digest
@@ -157,6 +168,7 @@ class PiOntologyAgent:
             env.update(environment(context, context_path))
             env['DATAELF_WORKFLOW_POLICY']=context['request']['workflow_policy']
             env['DATAELF_REVIEWED_WORKFLOW']='1'
+        offload = configure(env, context, context["request"]["workspace"], activation)
         env["PYTHONDONTWRITEBYTECODE"]="1"
         env.setdefault("PI_CODING_AGENT_DIR", str(pi_agent_dir(self.config)))
         env.setdefault("NPM_CONFIG_CACHE", str(pi_cache_dir(self.config)))
@@ -178,6 +190,8 @@ class PiOntologyAgent:
         # Keep all role-permitted tools executable; the extension advertises the
         # compact default subset and exposes advanced schemas on demand.
         active = available_tools(context,directory,all_tools=True)
+        if offload:
+            active = [*active, *TOOLS]
         command.extend(["--tools", ",".join(active)])
         cwd = pi_cwd(self.config)
         # Provider registration is shared; ontology tools remain an explicit allowlist.
@@ -187,6 +201,8 @@ class PiOntologyAgent:
                 command.extend(["--extension", str(extension)])
         command.extend(["--extension", str(Path(__file__).with_name("runtime") / "ontology.ts")])
         command.extend(["--extension", str(Path(__file__).with_name("runtime") / "graph.ts")])
+        if offload:
+            command.extend(["--extension", str(EXTENSION)])
         if skill_review(context):command.extend(['--extension',str(Path(__file__).with_name('runtime')/'inputs.ts')])
         env["DATAELF_GRAPH_CONTEXT"]=str(context_path)
         model = role_config.model or self.config.explorer.pi.model

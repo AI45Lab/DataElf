@@ -1,4 +1,5 @@
 """Host-owned reviewer calls for persisted reviewed local/maintenance handoffs."""
+from dataelf.context.launch import prompt_registry, activate_role
 from .launch import prepare_actor
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ from dataelf.ontology.graph.store import write_json
 from dataelf.ontology.errors import OntologyError
 
 
-def prepare_input(directory, task):
+def prepare_input(directory, task, options):
     from .tools import schemas, DESCRIPTIONS
     from dataelf.discovery.domain_services import compose, input_manifest, descriptions
     from dataelf.ontology.wire_schema import provider_schema
@@ -21,10 +22,12 @@ def prepare_input(directory, task):
     registry={n:{'description':desc.get(n,DESCRIPTIONS.get(n,'')),'schema':provider_schema(s)} for n,s in tools.items()}
     write_json(directory/'tools.json',registry)
     name='analysis_reviewer' if task['role']=='reviewer' else 'analysis_author'
-    system,prompt=compose(name,task,registry)
+    visible = prompt_registry(registry, options)
+    composed = {**task, 'result_offload_enabled': options.result_offload_enabled}
+    system,prompt=compose(name,composed,visible)
     (directory/'system.md').write_text(system)
     (directory/'prompt.md').write_text(prompt)
-    write_json(directory/'composed_input.json',input_manifest(name,system,prompt,registry,task))
+    write_json(directory/'composed_input.json',input_manifest(name,system,prompt,visible,composed))
     return registry
 
 
@@ -46,14 +49,16 @@ def run_local_analysis(job, context, contract, config, request, reviewer=None):
               'max_output_tokens':config.domain_config(job.spec.domain).get('analysis',{}).get('reviewer_max_output_tokens'),
               'submission':{'submission_id':request['request_id'],'submission_hash':request['object_hash'],
                             'files':request['files'],'graph_refs':[context.domain_context.get('graph_ref')] if context.domain_context.get('graph_ref') else []}}
-        path=directory/'context.json';write_json(path,task);tools=prepare_input(directory,task)
+        path=directory/'context.json';write_json(path,task)
+        activation = activate_role(task, config.env, context.env, context_path=path)
+        tools=prepare_input(directory,task,activation.options)
         actor_context=context.model_copy(update={'prompt_path':str(directory/'prompt.md'),
             'agent_resources':AgentResources(skills=context.agent_resources.skills),
             'env':{**context.env,'DATAELF_ANALYSIS_CONTEXT':str(path),'DATAELF_ANALYSIS_ROLE':'reviewer',
                 'DATAELF_WORKFLOW_POLICY':job.spec.workflow_policy,'DATAELF_ANALYSIS_TOOLS':','.join(tools)}})
         actor=_actor(config,'reviewer',attempt,reviewer,job.spec.domain)
         if hasattr(actor,'log_prefix'):actor.log_prefix=f'local_review_{request["request_id"][-8:]}_{attempt:04d}'
-        result=actor.run(job,prepare_actor(job,actor_context));check_cancelled();artifacts.extend(result.artifacts)
+        result=actor.run(job,prepare_actor(job,actor_context,activation));check_cancelled();artifacts.extend(result.artifacts)
         write_json(directory/'process_result.json',result.model_dump(mode='json'))
         if ledger.load(request['request_id']).get('feedback'):
             ledger.stage(request['request_id'],'author_scheduled');return artifacts

@@ -39,6 +39,7 @@ include = ["dataelf*"]
 
 [tool.setuptools.package-data]
 dataelf = [
+  "context/*.ts",
   "discovery/runtime/*.ts",
   "ontology/config.yaml.example",
   "ontology/runtime/*.ts",

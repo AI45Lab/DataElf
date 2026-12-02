@@ -1,17 +1,18 @@
 """Prepare reviewed-role resources before invoking the generic Pi executor."""
 
 from pathlib import Path
+from dataelf.context.launch import configure, EXTENSION, TOOLS
 from dataelf.discovery.contracts import AgentResources
 from dataelf.discovery.domain_services import environment
 from dataelf.discovery.policies import network_environment
 
 
-def prepare_actor(job, context):
+def prepare_actor(job, context, activation=None):
     workspace = Path(context.workspace_path)
     path = Path(context.env["DATAELF_ANALYSIS_CONTEXT"])
     role = context.env.get("DATAELF_ANALYSIS_ROLE", "analyst")
     env = {**network_environment(job.spec), **context.env}
-    env.update(environment(job.spec.model_dump(), path))
+    env.update(environment(context.workspace_path, path))
     env["DATAELF_REVIEWED_WORKFLOW"] = "1"
     env["DATAELF_WORKFLOW_POLICY"] = job.spec.workflow_policy
     package = Path(__file__).resolve().parents[2]
@@ -19,6 +20,11 @@ def prepare_actor(job, context):
         package / "discovery/runtime" / name
         for name in ("compat.ts", "outputs.ts", "analysis.ts")
     ]
+    tools = env.get("DATAELF_ANALYSIS_TOOLS") if role == "reviewer" else None
+    if configure(env, job.spec, workspace, activation, context_path=path):
+        extensions.append(EXTENSION)
+        if tools:
+            tools = ",".join(dict.fromkeys([*tools.split(","), *TOOLS]))
     extensions.append(package / "ontology/runtime/inputs.ts")
     graph = context.domain_context.get("graph_ref")
     root = context.domain_context.get("graph_root")
@@ -64,9 +70,7 @@ def prepare_actor(job, context):
                     )
                 ],
                 "compact_json_events": True,
-                "tools": (
-                    env.get("DATAELF_ANALYSIS_TOOLS") if role == "reviewer" else None
-                ),
+                "tools": tools,
                 "suffix": (
                     "执行当前独立审核，通过实际工具交接反馈。"
                     if role == "reviewer"

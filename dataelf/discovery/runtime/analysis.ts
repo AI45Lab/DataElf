@@ -1,6 +1,6 @@
 import {readFileSync,existsSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
-import {spawn} from 'node:child_process';
+import {runJsonBackend,assertBackendActive} from '../../ontology/runtime/backend.ts';
 import {installNativeCallGuard} from '../../ontology/runtime/native_calls.ts';
 import {outputLimit} from '../../ontology/runtime/output_limit.ts';
 import {trustedHandoff} from '../../ontology/runtime/tool_results.ts';
@@ -20,15 +20,8 @@ export default function(pi:any) {
  for(const [name,entry] of Object.entries(registry) as any) {
   pi.registerTool({name,label:name,description:entry.description,parameters:entry.schema,
    async execute(_id:string,args:any,signal:AbortSignal) {
-    const result=await new Promise<any>((resolve,reject)=>{
-     const child=spawn(process.env.DATAELF_PYTHON!,['-m','dataelf.discovery.analysis_review.tools',path],{stdio:['pipe','pipe','pipe']});
-     let out='',err='';const abort=()=>child.kill('SIGTERM');signal?.addEventListener('abort',abort,{once:true});
-     child.stdout.on('data',d=>out+=d);child.stderr.on('data',d=>err+=d);child.on('error',reject);
-     child.on('close',code=>{signal?.removeEventListener('abort',abort);try {
-      const value=JSON.parse(out);code?reject(new Error(JSON.stringify(value))):resolve(value);
-     }catch(error){reject(new Error(err||out||String(error)));}});
-     child.stdin.end(JSON.stringify({tool:name,arguments:args}));
-    });
+    const result=await runJsonBackend(process.env.DATAELF_PYTHON!,['-m','dataelf.discovery.analysis_review.tools',path],{tool:name,arguments:args},signal);
+    assertBackendActive(signal);
     return {content:[{type:'text',text:JSON.stringify(result)}],details:result};
    }
   });

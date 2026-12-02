@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 from dataelf.ontology.sources import digest
 from .evidence import SKILL_ROOT
 
-VERSION = 'ai-index-cli-skill-review.zh.v2'
+VERSION = 'ai-index-cli-skill-review.zh.v3'
 PACKAGE = Path(__file__).resolve().parent
 BODIES = {
     'ontology_author': PACKAGE / 'prompts/zh/ontology_author.md',
@@ -60,9 +60,10 @@ GRAPH_DESCRIPTIONS = {
 
 
 def descriptions():
+    from dataelf.context.tools import DESCRIPTIONS as archive
     from .skill_tools import DESCRIPTIONS as source
     from dataelf.ontology.collaboration_tools import DESCRIPTIONS as review
-    return {**ONTOLOGY_DESCRIPTIONS, **ANALYSIS_DESCRIPTIONS, **GRAPH_DESCRIPTIONS, **source, **review}
+    return {**ONTOLOGY_DESCRIPTIONS, **ANALYSIS_DESCRIPTIONS, **GRAPH_DESCRIPTIONS, **source, **review, **archive}
 
 
 def compose(role, context, tools):
@@ -83,6 +84,16 @@ def compose(role, context, tools):
             *(list(GRAPH_DESCRIPTIONS) if context.get('graph_refs') else [])]))
     protocols = '\n'.join('- '+name+'：'+known.get(name, '按本次实际工具参数执行。') for name in names)
     system = BODIES[role].read_text().strip() + '\n\n## 本次工具协议\n\n' + protocols
+    if 'context_read' in names and 'context_find' in names:
+        if context.get('result_offload_enabled', True):
+            system += ('\n\n遇到 context_offload 为 text-v2 或 native-file-v1 且 preview_complete=false 的回执时，'
+                       '当前仅显示预览。证据足够就继续任务；需要核对预览之外的信息时，再读回归档内容。')
+        else:
+            system += ('\n\n当前仅可读回历史档案，新结果保持原样。恢复后可用旧回执的 ref 或 context_find 定位既有输出；'
+                       '有具体证据缺口时再读回。')
+        system += (' 顶层 next_request 调用 context_read，按 ref 和 UTF-8 字节偏移 offset_bytes 续读该次输出。'
+                   'eof=true 只说明该次归档输出已读完。original_tool_next_request（如有）是原工具获取下一批数据的请求，'
+                   '两层续页不可混用。不要为找回已有输出重跑原命令，也不要凭截断片段推断缺失的事实。')
     system += '\n\n## 数据源 Skill\n\n' + json.dumps(skill,ensure_ascii=False)
     if role=='ontology_author':
         system += ('\n\n## 执行语法简表\n\n'
