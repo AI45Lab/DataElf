@@ -7,8 +7,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
-from dataelf.discovery.artifacts import ArtifactContractError, validate_outputs, validate_stage_artifacts, write_artifact_manifest
-from dataelf.discovery.contracts import ArtifactRef, DiscoveryJob, DomainPlugin, ReviewResult
+from dataelf.discovery.artifacts import ArtifactContractError, inventory_artifacts, validate_outputs, validate_stage_artifacts, write_artifact_manifest
+from dataelf.discovery.contracts import DiscoveryJob, DomainPlugin, ReviewResult
 from dataelf.discovery.redaction import redact_data, redact_text, secret_values
 from dataelf.discovery.run_control import check_cancelled, current_run
 from dataelf.schemas import new_id, now_utc
@@ -69,19 +69,7 @@ def _finalize(
 ) -> DiscoveryJob:
     if not error_code:
         _stage("finalization")
-    # Preserve intermediate evidence, including artifacts written before a
-    # component raised. Never inventory a path outside this run's workspace.
-    known = {item.path for item in job.artifacts}
-    for path in sorted(workspace.rglob("*")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        relative = path.relative_to(workspace).as_posix()
-        if relative in known or relative in {"artifact_manifest.json", "workspace_index.json"}:
-            continue
-        if not path.resolve().is_relative_to(workspace.resolve()):
-            continue
-        job.artifacts.append(ArtifactRef(artifact_id=f"workspace_file_{len(job.artifacts)}", kind="workspace_file",
-            path=relative, role="evidence", producer_stage="finalization"))
+    job.artifacts = inventory_artifacts(workspace, job.artifacts)
     job.status = "failed" if error_code else "completed"
     job.error_code = error_code
     job.error_message = error_message

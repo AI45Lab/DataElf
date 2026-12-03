@@ -62,15 +62,29 @@ CLI / API
 - `dataelf/tools/`
 - 任何未来在 `dataelf/` 下新建的、不属于 `domains/` 的子模块（例如 `dataelf/ontology/`）
 
-验证命令（CI 可执行）：
+使用 Git 跟踪文件核对依赖边界：
 
 ```bash
-grep -rn "ai_index\|finance\|trajectory_analysis" \
-  dataelf/discovery/ dataelf/ontology/ \
-  dataelf/cli.py dataelf/config.py dataelf/schemas.py \
-  dataelf/stores/ dataelf/tools/ 2>/dev/null
-# 必须返回空
+git grep -nE 'ai_index|finance|trajectory_analysis' -- dataelf/context/
+git grep -nE 'ai_index|finance|trajectory_analysis' -- dataelf/discovery/ dataelf/ontology/ dataelf/cli.py dataelf/config.py dataelf/schemas.py dataelf/stores/
 ```
+
+首条命令预期没有命中。第二条与 `ca4d106` 的同路径对比：仅保留 policies.py 的历史别名、artifacts.py 中的说明与 ontology/README.md 中的旧配置说明。比较时按文件和命中文本匹配，行号可因改动而移动。
+
+**共享组件的所有权**
+
+- `dataelf/context/` 由研究运行时维护，保存任务内不可变结果、角色访问范围和分页引用。`context/runtime.ts` 将 Pi 的工具完成事件接至档案桥接，`context/adapter.ts` 使用 Pi 的原生截断函数构造模型看到的预览。宿主通过显式的 `context_offload` 策略能力挂载。领域在自己的服务中声明已经分页的工具与登记来源的工具。
+- `dataelf/ontology/runtime/backend.ts` 由 ontology 运行时维护，是 Pi 扩展与宿主子进程之间的公共传输及错误诊断组件。模型可见错误、业务校验、宿主控制回执和审核决定仍由各自调用方负责。两个目录下的扩展随 Python 包分发。
+
+当前研究协议默认启用外置。通过 `DATAELF_CONTEXT_OPTIONS` 可按任务覆盖两项设置。`{"enabled":false}` 关闭本次角色扩展及读回工具；`{"result_offload_enabled":false}` 保留之前被授权引用的读回能力，后续结果照原样传递。默认阈值 12,000 字节、预览 3,000 字节适用于符合条件的自定义文本结果。Bash 的原生输出文件使用 Pi 自己的预览，来源的分页工具继续使用原来的续页协议。
+
+宿主按进程环境、配置环境、当前角色环境的顺序确定本次档案设置。系统提示、输入清单和 Pi 扩展挂载共用这份设置。读回工具由档案扩展执行，领域业务桥接的工具清单只登记本桥接能执行的工具。建图工具集合刷新时仍需保留本角色实际注册的读回工具。
+
+外置回执的顶层 `next_request` 用于读取本次工具结果。该引用读到 `eof=true` 后，如需更多来源记录，使用原工具的 `original_tool_next_request`（若有）。预览足以支撑当前判断时，角色可以直接继续任务。
+
+`context_read` 和 `context_find` 按当前任务及角色过滤。读回按 UTF-8 字节偏移分页，模型可以直接使用返回的 `next_request`。跨会话读回沿用当前任务的对象和审核绑定。角色会话目录里的 `context_offload.jsonl` 记录安装、归档或失败；验证真实启用时，核对下一轮请求中的引用、对应工具结果预览以及后续读回字节的 hash。组装角色输入前，宿主一次准备临时目录、档案库和域工具绑定。准备失败时，该角色使用原业务工具继续运行，原因记录在会话诊断中。启动后归档失败时向模型保留该工具原来给 Pi 的返回内容。
+
+宿主归档固定使用工作区根目录下的私有目录 `.dataelf-context/`。业务可使用名为 `context` 的文件，也可以在 `context/` 下保存报告和业务数据库。正式产物清单与送审快照排除 `.dataelf-context/`、`.dataelf-context-logs.json`、`.pi-tmp/` 和 `domain_services.json`。宿主创建启用外置的角色会话时，将诊断日志的实际相对路径登记在工作区私有的 `.dataelf-context-logs.json`。每个启用的会话尝试登记一次。写入方持独立锁，写满并同步同目录临时文件后原子替换登记表。登记失败时会话继续执行，诊断回退到标准错误。业务读取、送审和最终清单使用已提交的登记表，锁与临时文件同属宿主私有项。清点、业务遍历和送审在返回前复核登记表版本；并发登记时使用新快照重新收集。自定义建图目录同样生效；未登记的同名业务交付物保留声明的角色和校验和。业务读取、列举和来源导入遵循同一目录边界；读取档案内容需携带当前角色获准的引用。归档时流式记录 UTF-8 有效性与分块摘要，每次分页核验文件长度及本页涉及的字节。
 
 **允许的例外**：
 

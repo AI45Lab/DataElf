@@ -112,7 +112,7 @@ def resume_published_graph(workspace, manifest_path, *, workflow_policy='legacy'
             for relative,expected in approved.get('reviewer_evidence',{}).items():
                 if file_hash(origin/relative)!=expected:raise ValueError('Previous analysis reviewer evidence changed')
             from dataelf.discovery.domain_services import services
-            directories = services(submission['spec']).writable_dirs
+            directories = services({'workspace': str(origin), 'spec': submission['spec']}).writable_dirs
             copied={}
             for relative,expected in submission['files'].items():
                 if not any(Path(relative).is_relative_to(folder) for folder in directories):continue

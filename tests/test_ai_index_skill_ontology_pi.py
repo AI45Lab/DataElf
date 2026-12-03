@@ -19,16 +19,24 @@ from tests.test_ontology_pi_runtime import require_pi
 from tests.test_ai_index_skill_evidence import fake_curl
 
 
-@pytest.mark.parametrize('duplicate_issues', [False, True])
-def test_native_pi_queries_skill_saves_components_and_independently_reviews(tmp_path,fake_curl,monkeypatch,duplicate_issues):
+@pytest.mark.parametrize(('duplicate_issues', 'truncate'), [(False, False), (True, False), (False, True)],
+                         ids=['False', 'True', 'length-recovery'])
+def test_native_pi_queries_skill_saves_components_and_independently_reviews(tmp_path,fake_curl,monkeypatch,duplicate_issues,truncate):
     for key in list(os.environ):
         if key.lower().endswith('_proxy'):monkeypatch.delenv(key,raising=False)
     repo,binary=require_pi();workspace=tmp_path/'workspace';workspace.mkdir()
     monkeypatch.setenv('FAKE_RESPONSE','{"code":0,"data":{"total":1,"list":[{"id":"a","value":0}]}}')
     requests=[];positions={};tools_run=[]
+    saved_hash=None
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*_):pass
+        def reply(self, delta, reason):
+            events=[{'choices':[{'index':0,'delta':delta,'finish_reason':None}]},
+                    {'choices':[{'index':0,'delta':{},'finish_reason':reason}],'usage':{'prompt_tokens':1,'completion_tokens':1,'total_tokens':2}}]
+            data=(''.join('data: '+json.dumps(e)+'\n\n' for e in events)+'data: [DONE]\n\n').encode()
+            self.send_response(200);self.send_header('Content-Type','text/event-stream');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
         def do_POST(self):
+            nonlocal saved_hash
             body=json.loads(self.rfile.read(int(self.headers['Content-Length'])));requests.append(body)
             assert body['tool_choice']=='auto'
             assert not {'max_tokens','max_completion_tokens','max_output_tokens'} & body.keys(), body.keys()
@@ -41,6 +49,11 @@ def test_native_pi_queries_skill_saves_components_and_independently_reviews(tmp_
             if role=='modeler':
                 assert 'ontology_upsert_class' in visible and 'ai_index_query' in visible
                 current=digest(draft_state(path,context))
+                if truncate and i==4:
+                    saved_hash=current
+                    return self.reply({'role':'assistant','content':'Interrupted after saving Entry'}, 'length')
+                if truncate and i>4:
+                    i-=1
                 rows=EvidenceCatalog(workspace).records();row=rows[0] if rows else None
                 evidence=[row['response_file']+'#/data/list/0'] if row else []
                 if i==0:name,args='ai_index_skill',{}
@@ -75,10 +88,7 @@ def test_native_pi_queries_skill_saves_components_and_independently_reviews(tmp_
             assert name in visible
             tools_run.append((role,name))
             call={'index':0,'id':'c'+str(len(requests)),'type':'function','function':{'name':name,'arguments':json.dumps(args)}}
-            events=[{'choices':[{'index':0,'delta':{'role':'assistant','tool_calls':[call]},'finish_reason':None}]},
-                {'choices':[{'index':0,'delta':{},'finish_reason':'stop'}],'usage':{'prompt_tokens':1,'completion_tokens':1,'total_tokens':2}}]
-            data=(''.join('data: '+json.dumps(e)+'\n\n' for e in events)+'data: [DONE]\n\n').encode()
-            self.send_response(200);self.send_header('Content-Type','text/event-stream');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+            self.reply({'role':'assistant','tool_calls':[call]}, 'stop')
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler);thread=Thread(target=server.serve_forever,daemon=True);thread.start()
     agent=tmp_path/'agent';agent.mkdir();(agent/'settings.json').write_text(json.dumps({'retry':{'enabled':False}}))
     (agent/'models.json').write_text(json.dumps({'providers':{'controlled':{'baseUrl':f'http://127.0.0.1:{server.server_port}/v1',
@@ -99,7 +109,19 @@ def test_native_pi_queries_skill_saves_components_and_independently_reviews(tmp_
         assert records[0]['response_file'] in manifest['sourceFiles']
         assert any(p.endswith('record.json') for p in manifest['sourceFiles'])
         captures=list(workspace.glob('ontology/runs/*/sessions/*/effective_requests/*.json'))
-        assert len(captures)==len(requests)==12+int(duplicate_issues)
+        assert len(captures)==len(requests)==12+int(duplicate_issues)+int(truncate)
+        if truncate:
+            first,second=sorted(workspace.glob('ontology/runs/*/sessions/*_modeler'))
+            events=[json.loads(line) for line in (first/'events.jsonl').read_text().splitlines() if line.startswith('{')]
+            assert any(e.get('message',{}).get('stopReason')=='length' for e in events)
+            failure=json.loads((first/'control_failure.json').read_text())
+            assert failure['code']=='ONTOLOGY_OUTPUT_TRUNCATED' and failure['target']=='control'
+            assert failure['issues'][0]['recoverable'] and failure['backend_transport']['exit_code']==1
+            next_context=json.loads((second/'context.json').read_text())
+            assert next_context['recovery_state']['last_stop_reason']==failure['code']
+            assert digest(next_context['previous_draft'])==saved_hash
+            assert set(next_context['previous_draft']['classes'])=={'Entry'}
+            assert tools_run.count(('modeler','ontology_upsert_class'))==1
         assert all('ai-index-search' in json.loads(p.read_text())['payload']['messages'][0]['content'] for p in captures)
         # Re-entering a completed task reuses exactly its published revision.
         resumed=run_ontology(OntologyRequest(domain='ai_index',workspace=workspace,workflow_policy=CLI_SKILL_REVIEW,

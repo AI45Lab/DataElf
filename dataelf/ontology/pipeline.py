@@ -26,7 +26,7 @@ from .templates import (
 from .graph import GraphService
 from .errors import OntologyError, error_feedback
 from .collaboration import ReviewHandoff
-from dataelf.discovery.policies import skill_review
+from dataelf.discovery.policies import context_offload_enabled, skill_review
 
 from dataelf.discovery.domain_services import bind, evidence as EvidenceCatalog
 from .collaboration import ReviewLedger
@@ -352,6 +352,17 @@ def run_ontology(
                 context["previous_review"] = previous_review
             directory = draft / "sessions" / f"{calls:03d}_{role}"
             directory.mkdir(parents=True)
+            if context_offload_enabled(request):
+                from dataelf.context.config import resolve
+                from dataelf.context.launch import register_session_log
+
+                try:
+                    enabled = resolve(*getattr(agent, "context_env_layers", ())).enabled
+                except ValueError:
+                    enabled = False  # The role launcher handles invalid configuration.
+                if enabled:
+                    register_session_log(workspace, directory / "context_offload.jsonl")
+                    context["_diagnostic_log_attempted"] = True
             last_directory = directory
             last_role = role
             last_session_deadline = context["session_deadline_monotonic"]

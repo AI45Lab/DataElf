@@ -2,6 +2,7 @@
 import {readFileSync,existsSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {spawn} from 'node:child_process';
+import {runJsonBackend,assertBackendActive} from './backend.ts';
 import {objectArguments,containerArgument,checkArgumentTypes} from '../../discovery/runtime/arguments.ts';
 export default function(pi:any){
  const context=process.env.DATAELF_GRAPH_CONTEXT || process.env.DATAELF_ONTOLOGY_CONTEXT;
@@ -40,13 +41,14 @@ export default function(pi:any){
     // Pi's schema conversion can turn valid null into an empty string. Preserve
     // the normalized original arguments; the Python backend validates them again.
     args=prepare(originalInputs.get(_id) ?? args);originalInputs.delete(_id);
-    const result=await new Promise((resolve,reject)=>{
+    const result=modern ? await runJsonBackend(process.env.DATAELF_PYTHON || 'python',['-m','dataelf.ontology.graph.tools',context,name],args,signal) : await new Promise((resolve,reject)=>{
      const child=spawn(process.env.DATAELF_PYTHON || 'python',['-m','dataelf.ontology.graph.tools',context,name],{stdio:['pipe','pipe','pipe']});
      let out='',err='';const abort=()=>child.kill('SIGTERM');signal?.addEventListener('abort',abort,{once:true});
      child.stdout.on('data',d=>out+=d);child.stderr.on('data',d=>err+=d);child.on('error',reject);
      child.on('close',code=>{signal?.removeEventListener('abort',abort);code?reject(new Error(err || out)):resolve(JSON.parse(out));});
      child.stdin.end(JSON.stringify(args));
     });
+    if(modern)assertBackendActive(signal);
     return {content:[{type:'text',text:JSON.stringify(result)}],details:result};
    }
   });

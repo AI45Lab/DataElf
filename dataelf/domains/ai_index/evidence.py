@@ -11,7 +11,7 @@ import re
 import subprocess
 import uuid
 
-from dataelf.discovery.artifacts import resolve_workspace_path
+from dataelf.discovery.artifacts import resolve_business_path, resolve_workspace_path
 from dataelf.ontology.contracts import SourceInput
 from dataelf.ontology.sources import digest, file_hash, write_json
 
@@ -70,8 +70,9 @@ class EvidenceCatalog:
         return result
 
     def import_file(self, path, *, role, source_id=None):
-        path = resolve_workspace_path(self.workspace, str(path))
-        if path.is_symlink():
+        source = self.workspace / path
+        path = resolve_business_path(self.workspace, str(path))
+        if source.is_symlink():
             raise ValueError('Source imports may not be symlinks')
         raw = path.read_bytes();fmt=path.suffix.lower().lstrip('.')
         if fmt=='json':

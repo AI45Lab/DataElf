@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from dataelf.config import DataElfConfig
-from dataelf.discovery.artifacts import ArtifactContractError, validate_outputs, validate_stage_artifacts, write_artifact_manifest
+from dataelf.discovery.artifacts import ArtifactContractError, inventory_artifacts, validate_outputs, validate_stage_artifacts, write_artifact_manifest
 from dataelf.discovery.agent_resources import resolve_domain_resources
 from dataelf.discovery.contracts import (
     ArtifactRef,
@@ -92,7 +92,8 @@ def run_selected_job(
             spec = JobSpec.model_validate(normalized.model_dump())
             execute = execution_flow(spec, plugin.manifest)
             from .domain_services import bind
-            bind(workspace, spec.domain)
+            bind(workspace, spec.domain, agent_services=plugin.manifest.agent_services,
+                 registry=domain_registry, injected=injected_plugin)
             job.spec = spec
             job.context["audit_dirs"] = list(plugin.manifest.audit_dirs)
             prepare_workspace(workspace, spec)
@@ -253,27 +254,7 @@ def _finalize(
 ) -> DiscoveryJob:
     if not error_code:
         _stage("finalization")
-    # Preserve intermediate evidence, including artifacts written before a
-    # component raised. Never inventory a path outside this run's workspace.
-    known = {item.path for item in job.artifacts}
-    for path in sorted(workspace.rglob("*")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        relative = path.relative_to(workspace).as_posix()
-        if any(relative.startswith(directory.rstrip('/') + '/') for directory in job.context.get('audit_dirs', [])):
-            # Old submissions and reviewer scratch are audit logs, never output
-            # or analysis evidence selected merely because a file exists.
-            if relative in known:continue
-            job.artifacts.append(ArtifactRef(artifact_id=f'analysis_audit_{len(job.artifacts)}',kind='analysis_audit',
-                path=relative,role='log',producer_stage='analysis_review'))
-            known.add(relative)
-            continue
-        if relative in known or relative in {"artifact_manifest.json", "workspace_index.json"}:
-            continue
-        if not path.resolve().is_relative_to(workspace.resolve()):
-            continue
-        job.artifacts.append(ArtifactRef(artifact_id=f"workspace_file_{len(job.artifacts)}", kind="workspace_file",
-            path=relative, role="evidence", producer_stage="finalization"))
+    job.artifacts = inventory_artifacts(workspace, job.artifacts, job.context.get("audit_dirs", ()))
     job.status = "failed" if error_code else "completed"
     job.error_code = error_code
     job.error_message = error_message

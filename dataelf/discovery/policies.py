@@ -31,6 +31,7 @@ class Capabilities:
     analysis_review: bool = False
     recovery: bool = False
     unbounded: bool = False
+    context_offload: bool = False
 
 
 _POLICIES = {"legacy": (None, {"research", "server"}, Capabilities())}
@@ -77,6 +78,7 @@ register_policy(
         analysis_review=True,
         recovery=True,
         unbounded=True,
+        context_offload=True,
     ),
     workflow="reviewed_analysis",
 )
@@ -111,6 +113,18 @@ def skill_review(value):
         policy = getattr(value, "workflow_policy", None)
     record = _POLICIES.get(canonical_policy(policy)) if policy else None
     return bool(record and record[2].analysis_review)
+
+
+def context_offload_enabled(value):
+    """Resolve the task's declared protocol, including persisted role envelopes."""
+    if isinstance(value, dict):
+        policy = value.get("workflow_policy") or value.get("request", {}).get("workflow_policy")
+        if not policy:
+            policy = value.get("spec", {}).get("workflow_policy")
+    else:
+        policy = getattr(value, "workflow_policy", None)
+    record = _POLICIES.get(canonical_policy(policy))
+    return bool(record and record[2].context_offload)
 
 
 def cli_policy(domain, source_mode="api", *, requested="legacy"):

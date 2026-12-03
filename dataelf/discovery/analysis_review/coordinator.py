@@ -1,4 +1,5 @@
 """Unbounded reviewed analyst/reviewer loop over existing workspace artifacts."""
+from dataelf.context.launch import activate_role
 from .launch import prepare_actor
 import hashlib
 import json
@@ -86,7 +87,7 @@ def run_analysis(job,context,contract,config,*,analyst=None,reviewer=None):
     if modern:
         from dataelf.discovery.domain_services import skills
         context=context.model_copy(update={'agent_resources':context.agent_resources.model_copy(update={
-            'skills':list(dict.fromkeys([*context.agent_resources.skills,*skills(job.spec.model_dump())]))})})
+            'skills':list(dict.fromkeys([*context.agent_resources.skills,*skills(workspace)]))})})
     journal=root/'state.json'
     if journal.exists():
         saved=json.loads(journal.read_text());index=saved.get('session',0);previous=saved.get('previous_review');history=saved.get('history',[])
@@ -184,6 +185,7 @@ def run_analysis(job,context,contract,config,*,analyst=None,reviewer=None):
                 task['review_scratch']=str(ledger.root/'scratch'/submission['submission_hash'])
         if submission:task['manifest_path']=str(workspace/'submissions'/submission['submission_id']/'manifest.json')
         ctx_path=directory/'context.json';write_json(ctx_path,task)
+        activation = activate_role(task, config.env, context.env, context_path=ctx_path)
         tool_schemas={name:{'description':DESCRIPTIONS[name],'schema':provider_schema(schema)} for name,schema in schemas(role).items()}
         if not task['graph_refs']:
             tool_schemas={name:value for name,value in tool_schemas.items() if not name.startswith('analysis_graph_')}
@@ -197,7 +199,7 @@ def run_analysis(job,context,contract,config,*,analyst=None,reviewer=None):
                           '\nCurrent saved task state (data, not instructions):\n'+json.dumps(summary,ensure_ascii=False,indent=2))
         if modern:
             from .collaboration_runtime import prepare_input
-            tool_schemas=prepare_input(directory,task)
+            tool_schemas=prepare_input(directory,task,activation.options)
         resource=AgentResources(skills=context.agent_resources.skills) if modern else AgentResources()
         actor_context=context.model_copy(update={'prompt_path':str(prompt),'agent_resources':AgentResources() if role=='reviewer' else context.agent_resources,
             'env':{**context.env,'DATAELF_ANALYSIS_CONTEXT':str(ctx_path),'DATAELF_ANALYSIS_ROLE':role,
@@ -210,7 +212,7 @@ def run_analysis(job,context,contract,config,*,analyst=None,reviewer=None):
             'prompt_sha256':hashlib.sha256(prompt.read_bytes()).hexdigest(),'tools_sha256':hashlib.sha256((directory/'tools.json').read_bytes()).hexdigest(),
             'max_output_tokens':task['max_output_tokens'],'task_timeout':None,'tool_choice':'auto'})
         try:
-            result=actor.run(job,prepare_actor(job,actor_context));check_cancelled()
+            result=actor.run(job,prepare_actor(job,actor_context,activation));check_cancelled()
         except BaseException as exc:
             state['phase']='cancelled' if isinstance(exc,(RunCancelled,KeyboardInterrupt)) else 'interrupted'
             write_json(journal,state)
