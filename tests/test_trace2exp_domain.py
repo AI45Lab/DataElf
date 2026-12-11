@@ -36,6 +36,7 @@ EXPERIENCE = {
 def wt_record(monkeypatch):
     row = {
         "id": "record-1", "job_id": "job-1", "session_id": "session-1",
+        "step_id": "step-3", "created_at": "2026-12-10T08:00:00Z",
         "reward": 0, "env_name": "example_env", "is_session_completed": True,
         "chosen_trace": [
             {"role": "tool", "content": "Calculation failed: mixed units."},
@@ -118,9 +119,18 @@ def test_single_record_extraction_through_pi(config, wt_record):
     assert job.status == "completed", job.error_message
     assert calls == [FILTERS]
     ws = Path(job.workspace_path)
-    assert json.loads((ws / RAW).read_text()) == row
+    raw_snapshot = json.loads((ws / RAW).read_text())
+    assert "chosen_trace" not in raw_snapshot
+    assert raw_snapshot["id"] == row["id"]
+    assert raw_snapshot["step_id"] == "step-3"
+    assert raw_snapshot["created_at"] == "2026-12-10T08:00:00Z"
+    assert raw_snapshot["chosen_trace_sha256"].startswith("sha256:")
+    assert raw_snapshot["chosen_trace_bytes"] > 0
     trajectory = json.loads((ws / TRAJECTORY).read_text())
     assert trajectory["record_id"] == row["id"]
+    assert trajectory["step_id"] == "step-3"
+    assert trajectory["created_at"] == "2026-12-10T08:00:00Z"
+    assert trajectory["trace_sha256"] == raw_snapshot["chosen_trace_sha256"]
     assert trajectory["chosen_trace"] == row["chosen_trace"]
     assert json.loads((ws / RESULT).read_text()) == result
     skills = [Path("experience/example") / e["name"] / "SKILL.md" for e in result["experiences"]]
@@ -193,3 +203,13 @@ def test_invalid_config_and_modeling(config, wt_record):
     job = analyze(enabled, {})
     assert job.status == "failed" and job.error_code == "TRACE2EXP_MODELING_UNSUPPORTED"
     assert not wt_record[1]
+
+
+def test_persist_raw_trace_opt_in(config, wt_record):
+    row, _ = wt_record
+    opt_in = config.model_copy(update={"domains": {"trace2exp": {"persist_raw_trace": True}}})
+    job = analyze(opt_in, {"status": "extracted", "experiences": [EXPERIENCE]})
+    assert job.status == "completed", job.error_message
+    raw_snapshot = json.loads((Path(job.workspace_path) / RAW).read_text())
+    assert raw_snapshot["chosen_trace"] == row["chosen_trace"]
+    assert raw_snapshot["chosen_trace_sha256"].startswith("sha256:")

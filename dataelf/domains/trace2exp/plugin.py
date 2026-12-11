@@ -24,24 +24,42 @@ RAW = "raw/trace2exp/record.json"
 TRAJECTORY = "tables/trace2exp/trajectory.json"
 
 
+def _trace_digest(trace: object) -> tuple[str, int]:
+    encoded = json.dumps(trace, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest(), len(encoded)
+
+
+def _raw_snapshot(row: dict, *, include_trace: bool) -> dict:
+    trace_sha256, trace_bytes = _trace_digest(row.get("chosen_trace"))
+    snapshot = {key: value for key, value in row.items() if include_trace or key != "chosen_trace"}
+    snapshot["chosen_trace_sha256"] = trace_sha256
+    snapshot["chosen_trace_bytes"] = trace_bytes
+    return snapshot
+
+
 def _normalize(row: dict) -> dict:
     env_name = row.get("env_name")
     if env_name is not None and not isinstance(env_name, str):
         raise ValueError("Invalid WT environment name")
     env_type = re.sub(r"[-_]env(?:ironment)?$", "", (env_name or "").lower())
     env_type = re.sub(r"[^a-z0-9]+", "_", env_type).strip("_")
+    trace = row.get("chosen_trace")
+    trace_sha256, _ = _trace_digest(trace)
     return {
         "prepared_at": now_utc().isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         "record_id": row["id"],
         "job_id": row.get("job_id"),
         "session_id": row.get("session_id"),
+        "step_id": row.get("step_id"),
+        "created_at": row.get("created_at"),
         "env_type": env_type[:64].rstrip("_") or "wt_serving",
         "env_name": env_name,
         "agent_model": row.get("agent_model"),
         "reward": row.get("reward"),
         "is_truncated": row.get("is_truncated"),
         "is_session_completed": row.get("is_session_completed"),
-        "chosen_trace": row.get("chosen_trace"),
+        "trace_sha256": trace_sha256,
+        "chosen_trace": trace,
     }
 
 
@@ -77,8 +95,9 @@ class Trace2ExpPlugin:
                 resolve_workspace_path(workspace, folder).mkdir(parents=True, exist_ok=True)
             row = source.acquire(workspace, spec.parameters, tool_python=self.settings.tool_python)
             artifacts = []
+            raw_payload = _raw_snapshot(row, include_trace=self.settings.persist_raw_trace)
             for relative, kind, payload in (
-                (RAW, "wt_record", row),
+                (RAW, "wt_record", raw_payload),
                 (TRAJECTORY, "trajectory", _normalize(row)),
             ):
                 path = resolve_workspace_path(workspace, relative)

@@ -26,14 +26,14 @@ dataelf run --domain trace2exp --workflow-policy legacy \
 | workspace 路径 | 用途 |
 |---|---|
 | `experience/exp-public-api.json` | 主要交付。与 `exp-public-api-samples.json` 相同的顶层 JSON 数组，一条经验对应一条笔记 |
-| `raw/trace2exp/record.json` | WT 返回的所选字段快照 |
-| `tables/trace2exp/trajectory.json` | Pi 的输入，含记录定位信息、环境、模型、reward、轨迹和来源状态 |
+| `raw/trace2exp/record.json` | WT 记录的元数据及 `chosen_trace_sha256` / `chosen_trace_bytes` 摘要快照（避免与规范化轨迹双份落盘；如需保留完整原始轨迹，可设 `domains.trace2exp.persist_raw_trace: true`） |
+| `tables/trace2exp/trajectory.json` | Pi 的输入，含记录定位信息（含 `step_id`、`created_at`）、环境、模型、reward、轨迹摘要、完整轨迹和来源状态 |
 | `results/extraction.json` | Pi 的结构化抽取底稿。每项含适用条件、经验正文和可回查的证据，`note` 提供标题、步骤及观察结果 |
 | `experience/index.yaml` | 当前 job 的经验目录，按环境和标签检索 |
 | `experience/<env_type>/<name>/SKILL.md` | 每条经验的 Markdown 正文，文件头记录来源和证据 |
 | `reviews/quality_review.json` | DataElf 对来源完整性、证据指针和输出一致性的检查结果 |
 
-Pi 从轨迹内容提取经验，reward 仅作为样本背景。每项证据包括指向规范化轨迹的 JSON Pointer 与可核对的引文。领域导出器据此生成经验文件，审核阶段重新核对输入摘要和整套交付物。证据不足时，公开 JSON 为 `[]`，底稿的 `no_extraction` 和 `reason` 保留原因。未匹配到 WT 记录或 SDK 读取失败则在启动 Pi 前结束任务。
+Pi 从轨迹内容提取经验，reward 仅作为样本背景。每项证据包括指向规范化轨迹的 JSON Pointer、可核对的引文以及可选的 `record_id`（单轨迹可省略，多轨迹合并时必填）。领域导出器提供纯内存入口 `validate_and_render(...)` 与基于 workspace 的 `write_delivery(...)`，分别用于无本地落盘的批量流式核验以及单 job 落盘导出；审核阶段重新核对输入摘要和整套交付物。证据不足时，公开 JSON 为 `[]`，底稿的 `no_extraction` 和 `reason` 保留原因。未匹配到 WT 记录或 SDK 读取失败则在启动 Pi 前结束任务。
 
 笔记使用附件中的 21 个字段，包括 `steps: [{mention, desc}]`、`stats: [{label, value}]`。本地笔记的点赞、浏览和收藏数初始为 0，发布时间和配图地址为空字符串。新 job 的 `createdAt` 使用保存在输入快照中的 UTC 准备时间。同一来源记录的同名经验有稳定的 `externalId`。只有经验文件的旧 workspace 可以再次运行领域导出器，按原始证据补出公开 JSON；旧记录的 `createdAt` 使用原抽取文件的写入时间。
 

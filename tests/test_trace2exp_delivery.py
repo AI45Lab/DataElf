@@ -6,7 +6,9 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from dataelf.domains.trace2exp.delivery import INDEX, RESULT, TRAJECTORY, verify_delivery, write_delivery
+from dataelf.domains.trace2exp.delivery import (
+    INDEX, RESULT, TRAJECTORY, DeliveryError, validate_and_render, verify_delivery, write_delivery,
+)
 
 
 PUBLIC = Path("experience/exp-public-api.json")
@@ -49,14 +51,18 @@ def test_delivery_generates_job_local_files_and_is_idempotent(tmp_path):
     write_delivery(tmp_path)
     assert verify_delivery(tmp_path).experiences[0].name == "check_input"
     index = yaml.safe_load((tmp_path / INDEX).read_text())
-    assert index["stats"] == {"total_experiences": 1, "processed_sessions": 1}
+    assert index["stats"] == {"total_experiences": 1, "processed_records": 1, "processed_sessions": 1}
     entry, = index["environments"]["wt_serving"]
     assert entry["path"] == "wt_serving/check_input"
     path = tmp_path / "experience" / entry["path"] / "SKILL.md"
     _, header, content = path.read_text().split("---", 2)
     metadata = yaml.safe_load(header)
     assert metadata["source_record"] == "wt-22"
-    assert metadata["evidence"] == result["experiences"][0]["evidence"]
+    assert metadata["source_records"] == ["wt-22"]
+    assert metadata["support_count"] == 1
+    assert metadata["evidence"] == [
+        {"record_id": "wt-22", **result["experiences"][0]["evidence"][0]}
+    ]
     assert metadata["source_sessions"] == ["session-a"]
     assert "success_rate" not in metadata
     assert "先检查输入" in content
@@ -64,6 +70,8 @@ def test_delivery_generates_job_local_files_and_is_idempotent(tmp_path):
     note, = json.loads(public_path.read_text())
     assert note["description"] == result["experiences"][0]["description"]
     assert result["experiences"][0]["content"] in note["content"]
+    assert "tables/trace2exp/trajectory.json" not in note["content"]
+    assert "wt-22" in note["content"]
     unchanged = path.stat().st_mtime_ns
     public_mtime = public_path.stat().st_mtime_ns
     write_delivery(tmp_path)
@@ -273,3 +281,106 @@ def test_rejects_symlink_to_another_workspace(tmp_path):
     (workspace / RESULT).symlink_to(outside / "draft")
     with pytest.raises(ValueError):
         write_delivery(workspace)
+
+
+def test_in_memory_validate_and_render_supports_multi_trace_consolidation():
+    trajectories = {
+        "wt-1": {
+            "record_id": "wt-1", "job_id": "job-1", "session_id": "sess-1",
+            "env_type": "wt_serving", "reward": 0,
+            "chosen_trace": [{"role": "tool", "content": "File missing: data.csv"}],
+        },
+        "wt-2": {
+            "record_id": "wt-2", "job_id": "job-2", "session_id": "sess-2",
+            "env_type": "wt_serving", "reward": 1,
+            "chosen_trace": [{"role": "tool", "content": "Verified path exists before reading."}],
+        },
+    }
+    extraction = {
+        "status": "extracted",
+        "experiences": [{
+            "name": "verify_path_before_read",
+            "kind": "success_pattern",
+            "description": "读取前先核验文件路径是否存在。",
+            "trigger": "需要读取外部数据文件时。",
+            "content": "先检查目标路径是否存在，缺失时避免直接读取失败。",
+            "tags": ["files", "io"],
+            "evidence": [
+                {"record_id": "wt-1", "pointer": "/chosen_trace/0/content", "quote": "File missing"},
+                {"record_id": "wt-2", "pointer": "/chosen_trace/0/content", "quote": "Verified path exists"},
+            ],
+        }],
+    }
+    rendered = validate_and_render(
+        extraction, trajectories, created_at="2026-12-11T00:00:00.000Z",
+    )
+    note = rendered.public_notes.root[0].model_dump(by_alias=True)
+    assert "tables/trace2exp/trajectory.json" not in note["content"]
+    assert "[wt-1] /chosen_trace/0/content" in note["content"]
+    assert "[wt-2] /chosen_trace/0/content" in note["content"]
+    assert {"label": "支撑轨迹数", "value": "2"} in note["stats"]
+
+    # Order of cited records does not change consolidated note identity.
+    reversed_extraction = {
+        **extraction,
+        "experiences": [{**extraction["experiences"][0], "evidence": list(reversed(extraction["experiences"][0]["evidence"]))}],
+    }
+    rendered_reversed = validate_and_render(
+        reversed_extraction, trajectories, created_at="2026-12-11T00:00:00.000Z",
+    )
+    assert rendered_reversed.public_notes.root[0].id == rendered.public_notes.root[0].id
+
+    skill_text = rendered.files[Path("wt_serving/verify_path_before_read/SKILL.md")]
+    _, header, _ = skill_text.split("---", 2)
+    metadata = yaml.safe_load(header)
+    assert metadata["support_count"] == 2
+    assert metadata["source_records"] == ["wt-1", "wt-2"]
+    assert metadata["source_job_ids"] == ["job-1", "job-2"]
+    assert metadata["source_sessions"] == ["sess-1", "sess-2"]
+    assert "source_record" not in metadata
+    assert "evidence_file" not in metadata
+    index = yaml.safe_load(rendered.files[Path("index.yaml")])
+    assert index["stats"] == {"total_experiences": 1, "processed_records": 2, "processed_sessions": 2}
+
+
+def test_multi_trace_validation_requires_record_id_and_single_env():
+    trajectories = {
+        "wt-1": {
+            "record_id": "wt-1", "env_type": "env_a",
+            "chosen_trace": [{"content": "alpha"}],
+        },
+        "wt-2": {
+            "record_id": "wt-2", "env_type": "env_b",
+            "chosen_trace": [{"content": "beta"}],
+        },
+    }
+    base_exp = {
+        "name": "check_env", "kind": "failure_lesson", "description": "desc",
+        "trigger": "trig", "content": "body", "tags": ["t"],
+    }
+    missing_rid = {
+        "status": "extracted",
+        "experiences": [{**base_exp, "evidence": [{"pointer": "/chosen_trace/0/content", "quote": "alpha"}]}],
+    }
+    with pytest.raises(DeliveryError, match="record_id is required"):
+        validate_and_render(missing_rid, trajectories, created_at="2026-12-11T00:00:00.000Z")
+
+    unknown_rid = {
+        "status": "extracted",
+        "experiences": [{**base_exp, "evidence": [{"record_id": "wt-999", "pointer": "/chosen_trace/0/content", "quote": "alpha"}]}],
+    }
+    with pytest.raises(DeliveryError, match="does not match"):
+        validate_and_render(unknown_rid, trajectories, created_at="2026-12-11T00:00:00.000Z")
+
+    mixed_env = {
+        "status": "extracted",
+        "experiences": [{
+            **base_exp,
+            "evidence": [
+                {"record_id": "wt-1", "pointer": "/chosen_trace/0/content", "quote": "alpha"},
+                {"record_id": "wt-2", "pointer": "/chosen_trace/0/content", "quote": "beta"},
+            ],
+        }],
+    }
+    with pytest.raises(DeliveryError, match="single env_type"):
+        validate_and_render(mixed_env, trajectories, created_at="2026-12-11T00:00:00.000Z")

@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import TYPE_CHECKING, Annotated
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, StringConstraints
 
@@ -82,19 +83,40 @@ _CALL = re.compile(r"(/chosen_trace/(\d+)/tool_calls/(\d+)/function)/(name|argum
 _MESSAGE = re.compile(r"/chosen_trace/(\d+)/content(?:/.*)?")
 
 
-def _legacy_steps(item: Experience, trace: object) -> tuple[list[tuple[Step, list[int]]], str]:
+def _as_trajectory_map(trajectories: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    if isinstance(trajectories.get("record_id"), str) and "chosen_trace" in trajectories:
+        return {trajectories["record_id"]: trajectories}
+    return {str(record_id): trajectory for record_id, trajectory in trajectories.items()}
+
+
+def _resolve_record_id(record_id: str | None, trajectories: Mapping[str, Mapping[str, Any]]) -> str:
+    if record_id is not None:
+        if record_id not in trajectories:
+            raise ValueError("evidence record_id does not match any provided trajectory")
+        return record_id
+    if len(trajectories) == 1:
+        return next(iter(trajectories))
+    raise ValueError("evidence record_id is required when rendering across multiple trajectories")
+
+
+def _legacy_steps(
+    item: Experience,
+    trajectories: Mapping[str, Mapping[str, Any]],
+) -> tuple[list[tuple[Step, list[int]]], str]:
     """Group excerpts of a single function call without copying its other arguments."""
-    groups: dict[str, list[int]] = {}
+    groups: dict[tuple[str, str], list[int]] = {}
     for index, ref in enumerate(item.evidence):
+        record_id = _resolve_record_id(ref.record_id, trajectories)
         call = _CALL.fullmatch(ref.pointer)
-        group = call[1] if call else ref.pointer
+        group = (record_id, call[1] if call else ref.pointer)
         groups.setdefault(group, []).append(index)
 
     cited_steps = []
     result = "这条经验未单独记录任务结果。"
-    for indexes in groups.values():
+    for (record_id, _), indexes in groups.items():
         refs = [item.evidence[index] for index in indexes]
         pointer = refs[0].pointer
+        trace = trajectories[record_id]["chosen_trace"]
         excerpts = "、".join(f"「{ref.quote}」" for ref in refs)
         step = Step(mention="@trajectory", desc=f"轨迹记录{excerpts}")
         call = _CALL.fullmatch(pointer)
@@ -118,8 +140,13 @@ def _legacy_steps(item: Experience, trace: object) -> tuple[list[tuple[Step, lis
     return cited_steps, result
 
 
-def make_note(item: Experience, trajectory: dict, created_at: str) -> Note:
+def make_note(item: Experience, trajectories: Mapping[str, Any], created_at: str) -> Note:
     """Format one experience after delivery has checked its evidence against chosen_trace."""
+    trajectory_map = _as_trajectory_map(trajectories)
+    resolved_ids = [_resolve_record_id(ref.record_id, trajectory_map) for ref in item.evidence]
+    cited_records = list(dict.fromkeys(resolved_ids))
+    primary = trajectory_map[cited_records[0]]
+
     draft = item.note
     if draft:
         title, category, cover = draft.title, draft.category, draft.coverText
@@ -131,8 +158,12 @@ def make_note(item: Experience, trajectory: dict, created_at: str) -> Note:
         title = re.split(r"[；。\n]", item.description.strip(), maxsplit=1)[0] or item.description
         category = "Debug" if item.kind == "failure_lesson" else "General"
         cover = title
-        cited_steps, result = _legacy_steps(item, trajectory["chosen_trace"])
-    identity = [trajectory.get("job_id"), trajectory["record_id"], trajectory.get("session_id"), item.name]
+        cited_steps, result = _legacy_steps(item, trajectory_map)
+
+    if len(cited_records) == 1:
+        identity: list[Any] = [primary.get("job_id"), primary["record_id"], primary.get("session_id"), item.name]
+    else:
+        identity = ["consolidated", primary.get("env_type"), sorted(cited_records), item.name]
     encoded = json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()
     note_id = hashlib.sha256(encoded).hexdigest()[:24]
     steps = []
@@ -144,13 +175,26 @@ def make_note(item: Experience, trajectory: dict, created_at: str) -> Note:
                 raise ValueError("note step evidence_index is outside this experience's evidence array")
             cited_by[index].append(str(number))
 
+    multi_record = len(cited_records) > 1
     references = []
-    for ref, numbers in zip(item.evidence, cited_by, strict=True):
+    for ref, record_id, numbers in zip(item.evidence, resolved_ids, cited_by, strict=True):
         link = f"（步骤 {'、'.join(numbers)}）" if numbers else ""
-        references.append(f"{ref.pointer}{link}\n「{ref.quote}」")
+        prefix = f"[{record_id}] " if multi_record else ""
+        references.append(f"{prefix}{ref.pointer}{link}\n「{ref.quote}」")
+
+    if not multi_record:
+        header_parts = [f"WT 记录 {primary['record_id']}"]
+        if primary.get("job_id"):
+            header_parts.append(f"job_id={primary['job_id']}")
+        if primary.get("session_id"):
+            header_parts.append(f"session_id={primary['session_id']}")
+        evidence_header = " · ".join(header_parts)
+    else:
+        evidence_header = f"WT 多轨迹合并（共 {len(cited_records)} 条：{', '.join(cited_records)}）"
+
     content = (
         f"【适用条件】\n{item.trigger}\n\n【经验正文】\n{item.content}\n\n"
-        f"【轨迹证据】\nWT 记录 {trajectory['record_id']} · tables/trace2exp/trajectory.json\n"
+        f"【轨迹证据】\n{evidence_header}\n"
         + "\n\n".join(references)
     )
     return Note(
@@ -160,6 +204,7 @@ def make_note(item: Experience, trajectory: dict, created_at: str) -> Note:
         stats=[
             Stat(label="复盘步骤数", value=str(len(steps))),
             Stat(label="轨迹引文数", value=str(len(item.evidence))),
+            Stat(label="支撑轨迹数", value=str(len(cited_records))),
         ],
         likes=0, views=0, saves=0, externalId=f"trace2exp_{note_id}", author="DataElf",
         coverText=cover, authorStatus="DataElf 生成", publishedAt="",

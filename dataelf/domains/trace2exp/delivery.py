@@ -8,9 +8,11 @@ import os
 import re
 import sys
 import tempfile
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -34,6 +36,10 @@ class DeliveryError(ValueError):
 
 
 class Evidence(DeliveryModel):
+    record_id: NonBlank | None = Field(
+        default=None,
+        description="来源轨迹的 record_id；单轨迹任务可省略，多轨迹合并时必填",
+    )
     pointer: NonBlank
     quote: NonBlank
 
@@ -112,13 +118,141 @@ def _yaml(value: dict) -> str:
     return yaml.safe_dump(value, allow_unicode=True, sort_keys=False)
 
 
+@dataclass(frozen=True)
+class RenderedDelivery:
+    extraction: Extraction
+    files: dict[Path, str]
+    public_notes: PublicNotes
+
+
+def _validate_trajectories(trajectories: Mapping[str, Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
+    if not trajectories:
+        raise DeliveryError("at least one trajectory is required for validation")
+    normalized: dict[str, Mapping[str, Any]] = {}
+    for key, trajectory in trajectories.items():
+        if not isinstance(trajectory, Mapping):
+            raise DeliveryError("trajectory payload must be a mapping")
+        record_id = trajectory.get("record_id")
+        if not isinstance(record_id, str) or not record_id.strip() or record_id != key:
+            raise DeliveryError("trajectory record_id must match its lookup key")
+        env_type = trajectory.get("env_type")
+        if not isinstance(env_type, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", env_type):
+            raise DeliveryError("invalid environment directory in the normalized trajectory")
+        if "chosen_trace" not in trajectory:
+            raise DeliveryError("normalized trajectory is missing chosen_trace")
+        normalized[record_id] = trajectory
+    return normalized
+
+
+def _resolve_evidence_record_id(evidence: Evidence, trajectories: Mapping[str, Mapping[str, Any]]) -> str:
+    if evidence.record_id is not None:
+        if evidence.record_id not in trajectories:
+            raise DeliveryError("evidence record_id does not match any provided trajectory")
+        return evidence.record_id
+    if len(trajectories) == 1:
+        return next(iter(trajectories))
+    raise DeliveryError("evidence record_id is required when validating across multiple trajectories")
+
+
+def validate_and_render(
+    extraction: Extraction | Mapping[str, Any],
+    trajectories: Mapping[str, Mapping[str, Any]],
+    *,
+    created_at: str,
+    evidence_file: str | None = None,
+) -> RenderedDelivery:
+    """Validate extraction evidence purely in memory and render experience artifacts."""
+    result = extraction if isinstance(extraction, Extraction) else Extraction.model_validate(extraction)
+    trajectory_map = _validate_trajectories(trajectories)
+
+    files: dict[Path, str] = {}
+    environments: dict[str, list[dict[str, Any]]] = {}
+    public_notes = []
+    tags_index: dict[str, list[str]] = {}
+    for item in result.experiences:
+        resolved_evidence: list[dict[str, str]] = []
+        cited_records: list[str] = []
+        for evidence in item.evidence:
+            record_id = _resolve_evidence_record_id(evidence, trajectory_map)
+            _check_reference(trajectory_map[record_id]["chosen_trace"], evidence)
+            cited_records.append(record_id)
+            resolved_evidence.append({
+                "record_id": record_id,
+                "pointer": evidence.pointer,
+                "quote": evidence.quote,
+            })
+
+        unique_records = list(dict.fromkeys(cited_records))
+        cited_trajectories = {rid: trajectory_map[rid] for rid in unique_records}
+        cited_envs = list(dict.fromkeys(trajectory_map[rid]["env_type"] for rid in unique_records))
+        if len(cited_envs) != 1:
+            raise DeliveryError("experience evidence must belong to a single env_type")
+        env_type = cited_envs[0]
+
+        public_notes.append(make_note(item, cited_trajectories, created_at))
+        path = Path(env_type) / item.name
+        environments.setdefault(env_type, []).append({
+            "name": item.name, "summary": item.description,
+            "tags": item.tags, "path": path.as_posix(),
+        })
+        for tag in dict.fromkeys(item.tags):
+            tags_index.setdefault(tag, []).append(item.name)
+
+        source_sessions = list(dict.fromkeys(
+            trajectory_map[rid]["session_id"]
+            for rid in unique_records
+            if trajectory_map[rid].get("session_id")
+        ))
+        source_job_ids = list(dict.fromkeys(
+            trajectory_map[rid]["job_id"]
+            for rid in unique_records
+            if trajectory_map[rid].get("job_id")
+        ))
+        # Success rates require repeated trials. Preserve the observed records' identity.
+        metadata: dict[str, Any] = {
+            "name": item.name, "version": "1.0", "env_type": env_type,
+            "description": item.description, "trigger": item.trigger, "kind": item.kind,
+            "tags": item.tags,
+            "support_count": len(unique_records),
+            "source_records": unique_records,
+        }
+        if len(unique_records) == 1:
+            primary = trajectory_map[unique_records[0]]
+            metadata["source_record"] = primary["record_id"]
+            metadata["source_job_id"] = primary.get("job_id")
+        else:
+            metadata["source_job_ids"] = source_job_ids
+        metadata["source_sessions"] = source_sessions
+        if evidence_file is not None:
+            metadata["evidence_file"] = evidence_file
+        metadata["evidence"] = resolved_evidence
+        files[path / "SKILL.md"] = f"---\n{_yaml(metadata)}---\n\n{item.content.rstrip()}\n"
+
+    notes_model = PublicNotes(public_notes)
+    files[Path(PUBLIC_NOTES.name)] = notes_model.model_dump_json(by_alias=True, indent=2) + "\n"
+    distinct_sessions = {
+        traj["session_id"] for traj in trajectory_map.values() if traj.get("session_id")
+    }
+    processed_sessions = len(distinct_sessions) if distinct_sessions else len(trajectory_map)
+    files[Path("index.yaml")] = _yaml({
+        "stats": {
+            "total_experiences": len(result.experiences),
+            "processed_records": len(trajectory_map),
+            "processed_sessions": processed_sessions,
+        },
+        "environments": environments,
+        "tags_index": tags_index,
+    })
+    return RenderedDelivery(extraction=result, files=files, public_notes=notes_model)
+
+
 def _render(workspace: Path) -> tuple[Extraction, dict[Path, str]]:
     result_path = _input_file(workspace, RESULT)
     result = Extraction.model_validate_json(result_path.read_bytes())
     trajectory = json.loads(_input_file(workspace, TRAJECTORY).read_bytes())
-    env_type = trajectory["env_type"]
-    if not isinstance(env_type, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", env_type):
-        raise DeliveryError("invalid environment directory in the normalized trajectory")
+    record_id = trajectory.get("record_id") if isinstance(trajectory, dict) else None
+    if not isinstance(record_id, str) or not record_id.strip():
+        raise DeliveryError("missing record_id in the normalized trajectory")
 
     # New jobs persist their UTC timestamp in the checksummed trajectory. Older
     # jobs still have the timestamp of the original Pi extraction on disk.
@@ -127,38 +261,13 @@ def _render(workspace: Path) -> tuple[Extraction, dict[Path, str]]:
         created_at = datetime.fromtimestamp(result_path.stat().st_mtime, timezone.utc).isoformat(
             timespec="milliseconds"
         ).replace("+00:00", "Z")
-    files = {}
-    entries = []
-    public_notes = []
-    tags_index: dict[str, list[str]] = {}
-    for item in result.experiences:
-        for evidence in item.evidence:
-            _check_reference(trajectory["chosen_trace"], evidence)
-        public_notes.append(make_note(item, trajectory, created_at))
-        path = Path(env_type) / item.name
-        entries.append({"name": item.name, "summary": item.description,
-                        "tags": item.tags, "path": path.as_posix()})
-        for tag in dict.fromkeys(item.tags):
-            tags_index.setdefault(tag, []).append(item.name)
-        # Success rates require repeated trials. Preserve the observed record's identity.
-        metadata = {
-            "name": item.name, "version": "1.0", "env_type": env_type,
-            "description": item.description, "trigger": item.trigger, "kind": item.kind,
-            "tags": item.tags, "source_record": trajectory["record_id"],
-            "source_job_id": trajectory.get("job_id"),
-            "source_sessions": [trajectory["session_id"]] if trajectory.get("session_id") else [],
-            "evidence_file": TRAJECTORY.as_posix(),
-            "evidence": [ref.model_dump() for ref in item.evidence],
-        }
-        files[path / "SKILL.md"] = f"---\n{_yaml(metadata)}---\n\n{item.content.rstrip()}\n"
-
-    files[Path(PUBLIC_NOTES.name)] = PublicNotes(public_notes).model_dump_json(by_alias=True, indent=2) + "\n"
-    files[Path("index.yaml")] = _yaml({
-        "stats": {"total_experiences": len(entries), "processed_sessions": 1},
-        "environments": {env_type: entries} if entries else {},
-        "tags_index": tags_index,
-    })
-    return result, files
+    rendered = validate_and_render(
+        result,
+        {record_id: trajectory},
+        created_at=created_at,
+        evidence_file=TRAJECTORY.as_posix(),
+    )
+    return rendered.extraction, rendered.files
 
 
 def _check_tree(workspace: Path, files: dict[Path, str], *, allow_legacy: bool = False) -> None:

@@ -7,12 +7,21 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
-from dataelf.domains.trace2exp.source import COLUMNS, Filters, SourceError, _select_one, acquire
+from dataelf.domains.trace2exp.source import (
+    COLUMNS, METADATA_COLUMNS, TRACE_COLUMNS, Filters, SourceError, _select_one, acquire,
+)
 
 
 def fake_client(rows):
     tables = SimpleNamespace(profile="test", serving_table="serving_test")
     return SimpleNamespace(config=SimpleNamespace(tables=tables), query_data=Mock(return_value=rows))
+
+
+def test_columns_separate_metadata_and_trace_fields():
+    assert "created_at" in METADATA_COLUMNS
+    assert "chosen_trace" not in METADATA_COLUMNS
+    assert TRACE_COLUMNS == ("chosen_trace",)
+    assert COLUMNS == METADATA_COLUMNS + TRACE_COLUMNS
 
 
 def test_read_one_trajectory_with_exact_filters():
@@ -71,12 +80,13 @@ def test_sdk_process_returns_large_trace_and_suppresses_diagnostics(tmp_path, mo
     )
     (sdk / "client.py").write_text(
         "import os\n"
+        "from datetime import datetime, timezone\n"
         "class WTGatewayClient:\n"
         "    def __init__(self, *, config):\n"
         "        self.config = config\n"
         "    def query_data(self, **kwargs):\n"
         "        os.write(1, os.environ['AWS_SECRET_ACCESS_KEY'].encode())\n"
-        "        return [{'id': 'r', 'reward': 0, 'chosen_trace': [{'text': 'x'*100000}]}]\n"
+        "        return [{'id': 'r', 'reward': 0, 'created_at': datetime(2026, 12, 11, tzinfo=timezone.utc), 'chosen_trace': [{'text': 'x'*100000}]}]\n"
         "    def close(self):\n"
         "        os.write(2, b'test SDK diagnostic')\n"
     )
@@ -92,6 +102,7 @@ def test_sdk_process_returns_large_trace_and_suppresses_diagnostics(tmp_path, mo
     workspace.mkdir()
     row = acquire(workspace, {"reward": 0}, tool_python=sys.executable)
     assert len(row["chosen_trace"][0]["text"]) == 100000
+    assert row["created_at"] == "2026-12-11T00:00:00+00:00"
     assert "test-secret" not in json.dumps(row)
     assert capfd.readouterr() == ("", "")
     assert list(workspace.iterdir()) == []

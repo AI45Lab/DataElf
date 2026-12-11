@@ -8,6 +8,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +19,12 @@ from dataelf.domains.trajectory_analysis.tools.wt_serving.bridge import mute_sdk
 
 
 TABLE = "serving_test"
-COLUMNS = ("id", "job_id", "session_id", "step_id", "env_name", "agent_model", "reward",
-           "is_truncated", "is_session_completed", "chosen_trace")
+METADATA_COLUMNS = (
+    "id", "job_id", "session_id", "step_id", "created_at", "env_name",
+    "agent_model", "reward", "is_truncated", "is_session_completed",
+)
+TRACE_COLUMNS = ("chosen_trace",)
+COLUMNS = METADATA_COLUMNS + TRACE_COLUMNS
 _ERRORS = {
     "TRACE2EXP_WT_CONFIG": "The WT test profile, SDK interpreter and connection settings are required.",
     "TRACE2EXP_WT_READ_FAILED": "The WT SDK could not read the selected trajectory.",
@@ -146,6 +151,12 @@ def acquire(workspace: Path, parameters: dict, *, tool_python: str) -> dict:
     return validate_row(response.get("row"), filters)
 
 
+def _json_default(value: Any) -> str:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError(f"Unsupported WT field type: {type(value).__name__}")
+
+
 def _main() -> None:
     try:
         filters = Filters.model_validate_json(sys.stdin.buffer.read())
@@ -155,7 +166,7 @@ def _main() -> None:
                 row = _select_one(client, filters)
             finally:
                 client.close()
-        output = json.dumps({"row": row}, ensure_ascii=False, allow_nan=False)
+        output = json.dumps({"row": row}, ensure_ascii=False, allow_nan=False, default=_json_default)
     except SourceError as exc:
         output = json.dumps({"error": exc.code})
     except Exception:
