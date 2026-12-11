@@ -13,7 +13,7 @@ CLI / API
   -> domain review
 ```
 
-The source tree includes `ai_index`, `trajectory_analysis`, and `finance`. All cases use the same domain-aware entrypoint:
+The source tree includes `ai_index`, `trajectory_analysis`, `trace2exp`, and `finance`. All cases use the same domain-aware entrypoint:
 
 ```bash
 dataelf run --domain ai_index "围绕 Agentic LLMs，基于 AI Index，发现最近值得关注的 3 个 insight"
@@ -244,6 +244,10 @@ not require regenerating the entire contract. This output tool is not enabled in
 The `trajectory_analysis` domain uses a domain-owned Python Client to query WT Serving read-only and identify evidence-supported deviations in agent trajectories. It owns bounded acquisition, analysis instructions, and report review; no global WT registration is required.
 
 See the [Trajectory Analysis README](dataelf/domains/trajectory_analysis/README.md) for installation, configuration, a normal task example, artifacts, Skill/Client development, tests, and source/wheel/POSIX limits.
+
+## Trace2Exp domain
+
+`trace2exp` reads one WT Serving record before Pi starts. Pi extracts reusable success patterns and failure lessons with references to the saved trajectory. The primary output is `experience/exp-public-api.json`, a JSON array with one public API note per experience. Each job also keeps its evidence, index and Skill files. See the [Trace2Exp README](dataelf/domains/trace2exp/README.md) for filters, invocation and outputs.
 
 ## Finance domain
 

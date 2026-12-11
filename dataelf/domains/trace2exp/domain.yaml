@@ -1,0 +1,11 @@
+domain: trace2exp
+version: "1"
+display_name: 轨迹经验抽取
+plugin: dataelf.domains.trace2exp.plugin:create_plugin
+capabilities:
+  - readonly_wt_acquisition
+  - evidence_referenced_experience_extraction
+workspace_dirs:
+  - raw/trace2exp
+  - tables/trace2exp
+  - results
