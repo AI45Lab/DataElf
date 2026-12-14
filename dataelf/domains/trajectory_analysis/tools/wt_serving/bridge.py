@@ -1,34 +1,14 @@
 """One bounded JSON request per process; SDK diagnostics never reach the agent."""
 from __future__ import annotations
 
-import contextlib
 import json
-import os
 import sys
-from collections.abc import Iterator
 
-from .adapter import ServingAdapter, create_client, validate
+from dataelf.tools.wt_serving import create_client, mute_sdk
+
+from .adapter import ServingAdapter, validate
 
 MAX_INPUT = 8192
-
-
-@contextlib.contextmanager
-def mute_sdk() -> Iterator[None]:
-    # Redirect OS descriptors too: native DLDB and logging handlers may bypass Python streams.
-    sys.stdout.flush()
-    sys.stderr.flush()
-    saved = [os.dup(fd) for fd in (1, 2)]
-    try:
-        with open(os.devnull, "w") as sink:
-            for fd in (1, 2):
-                os.dup2(sink.fileno(), fd)
-            yield
-    finally:
-        sys.stdout.flush()
-        sys.stderr.flush()
-        for fd, original in zip((1, 2), saved):
-            os.dup2(original, fd)
-            os.close(original)
 
 
 def main() -> int:

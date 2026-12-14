@@ -243,9 +243,7 @@ def test_schema_projection_matches_sdk():
 def test_catalog_never_creates_or_lists(monkeypatch):
     import dldb.table
 
-    from dataelf.domains.trajectory_analysis.tools.wt_serving.catalog import (
-        ServingCatalog,
-    )
+    from dataelf.tools.wt_serving import ServingCatalog
 
     record = SimpleNamespace(table_name="serving_test")
     monkeypatch.setattr(dldb.table, "InformationSchemaRecord", lambda row: record)
@@ -267,9 +265,7 @@ def test_catalog_never_creates_or_lists(monkeypatch):
 
 
 def test_catalog_missing_fails_closed():
-    from dataelf.domains.trajectory_analysis.tools.wt_serving.catalog import (
-        ServingCatalog,
-    )
+    from dataelf.tools.wt_serving import ServingCatalog
 
     db = Mock()
     db.open_table.side_effect = RuntimeError("missing")

@@ -85,7 +85,7 @@ dataelf run --domain trajectory_analysis --no-modeling \
 | [domain.yaml](domain.yaml)、[plugin.py](plugin.py)、[config.py](config.py) | manifest、typed config、prepare、输出契约及插件入口 |
 | [prompt.py](prompt.py)、[Skill](pi/skills/wt-serving-query/SKILL.md) | 分析方法与读取/调用指令；Skill 负责查询约定 |
 | [client.py](client.py)、[connector.py](connector.py) | Agent 入口、持久预算、raw 和来源投影 |
-| [Tool](tools/wt_serving/adapter.py)、[bridge](tools/wt_serving/bridge.py)、[catalog](tools/wt_serving/catalog.py) | 只读参数、JSON 子进程协议与 SDK 适配 |
+| [Tool](tools/wt_serving/adapter.py)、[bridge](tools/wt_serving/bridge.py)（底层复用 [dataelf/tools/wt_serving](../../tools/wt_serving/)） | 只读参数、64KiB 截断与 JSON 子进程协议；只读 catalog、SDK 连接与静默由公共层提供 |
 | [analysis.py](analysis.py)、[review.py](review.py) | 报告与采集一致性检查，插件委托 review_analysis |
 
 本 domain 使用公共资源加载契约。Skill 位于 `pi/skills/wt-serving-query/SKILL.md`，无需全局注册或手工配置 `--skill`。

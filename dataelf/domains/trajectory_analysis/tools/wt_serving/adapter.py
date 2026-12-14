@@ -2,10 +2,17 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr
+
+from dataelf.tools.wt_serving import (
+    IDENTIFIER,
+    create_client,
+    identifier,
+    require_test_serving,
+    sql_string_literal,
+)
 
 MAX_LIMIT = 20
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -16,7 +23,6 @@ COLUMNS = (
     "serving_updated_at", "is_terminal", "is_truncated", "is_session_completed",
     "is_trainable", "step_reward", "reward",
 )
-IDENTIFIER = re.compile(r"[^\x00-\x1f\x7f]{1,1024}\Z")
 
 
 class Arguments(BaseModel):
@@ -39,12 +45,6 @@ class Get(Arguments):
 
 
 MODELS: dict[str, type[Arguments]] = {"wt_search_records": Search, "wt_get_record": Get}
-
-
-def identifier(value: str) -> str:
-    if not IDENTIFIER.fullmatch(value):
-        raise ValueError("invalid identifier")
-    return value
 
 
 def validate(tool: str, arguments: Any) -> Arguments:
@@ -97,9 +97,7 @@ class ServingAdapter:
         self._check_table()
 
     def _check_table(self) -> None:
-        tables = self._client.config.tables
-        if tables.profile != "test" or tables.serving_table != "serving_test":
-            raise ValueError("WT test serving configuration required")
+        require_test_serving(self._client.config.tables)
 
     def call(self, tool: str, arguments: Any) -> dict[str, Any]:
         request = validate(tool, arguments)
@@ -108,10 +106,10 @@ class ServingAdapter:
         for field in ("job_id", "session_id"):
             value = getattr(request, field, None)
             if value is not None:
-                predicates.append(f"{field} = '{identifier(value).replace(chr(39), chr(39) * 2)}'")
+                predicates.append(f"{field} = {sql_string_literal(value)}")
         limit = getattr(request, "limit", 1)
         if isinstance(request, Get):
-            predicates.append(f"id = '{identifier(request.record_id).replace(chr(39), chr(39) * 2)}'")
+            predicates.append(f"id = {sql_string_literal(request.record_id)}")
         if isinstance(request, Search) and request.reward is not None:
             predicates.append(f"reward = {request.reward!r}")
         columns: tuple[str, ...] = COLUMNS
@@ -127,28 +125,3 @@ class ServingAdapter:
             deserialize_json=True,
         )
         return bounded_result(rows, limit, columns)
-
-
-def create_client() -> Any:
-    """Called only inside the bridge's muted SDK process boundary."""
-    import os
-
-    from wt_sdk.client import WTGatewayClient
-    from wt_sdk.config import GatewayConfig
-
-    required = ("WT_SDK_DB_URI", "WT_SDK_S3_ENDPOINT", "AWS_ACCESS_KEY_ID",
-                "AWS_SECRET_ACCESS_KEY")
-    if os.environ.get("WT_SDK_PROFILE") != "test" or not all(os.getenv(k) for k in required):
-        raise ValueError("WT test environment required")
-    config = GatewayConfig()
-    if config.tables.profile != "test" or config.tables.serving_table != "serving_test":
-        raise ValueError("WT test serving configuration required")
-    config.log_dldb_metrics_summary_on_close = False
-    # DLDB normally creates a missing information_schema during connect.
-    # Replace only that constructor; never invoke the auto-creating path.
-    from unittest.mock import patch
-
-    from .catalog import ServingCatalog
-
-    with patch("dldb.session.InformationSchemaTable", ServingCatalog):
-        return WTGatewayClient(config=config)

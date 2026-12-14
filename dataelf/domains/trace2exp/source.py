@@ -14,11 +14,19 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
-from dataelf.domains.trajectory_analysis.tools.wt_serving.adapter import create_client, identifier
-from dataelf.domains.trajectory_analysis.tools.wt_serving.bridge import mute_sdk
+from dataelf.tools.wt_serving import (
+    REQUIRED_ENV_VARS,
+    TEST_PROFILE,
+    TEST_SERVING_TABLE,
+    create_client,
+    identifier,
+    mute_sdk,
+    require_test_serving,
+    sql_string_literal,
+)
 
 
-TABLE = "serving_test"
+TABLE = TEST_SERVING_TABLE
 METADATA_COLUMNS = (
     "id", "job_id", "session_id", "step_id", "created_at", "env_name",
     "agent_model", "reward", "is_truncated", "is_session_completed",
@@ -77,8 +85,7 @@ class Filters(BaseModel):
         parts = []
         for column, value in self.columns().items():
             if isinstance(value, str):
-                escaped = value.replace("'", "''")
-                parts.append(f"{column} = '{escaped}'")
+                parts.append(f"{column} = {sql_string_literal(value)}")
             else:
                 # Send the exact stored value even if the query engine widens
                 # the Arrow float32 column for comparison with its SQL literal.
@@ -104,9 +111,10 @@ def validate_row(row: dict, filters: Filters) -> dict:
 
 
 def _select_one(client, filters: Filters) -> dict:
-    tables = client.config.tables
-    if tables.profile != "test" or tables.serving_table != TABLE:
-        raise SourceError("TRACE2EXP_WT_CONFIG")
+    try:
+        require_test_serving(client.config.tables)
+    except ValueError:
+        raise SourceError("TRACE2EXP_WT_CONFIG") from None
     rows = client.query_data(
         table=TABLE, filter_query=filters.predicate(), limit=1, columns=list(COLUMNS),
         order_by=None, ascending=True, checkout_latest=True, exclude_none=False,
@@ -123,12 +131,11 @@ def acquire(workspace: Path, parameters: dict, *, tool_python: str) -> dict:
     """Run the SDK in a separate interpreter and keep its diagnostics out of the workspace."""
     filters = Filters.model_validate(parameters)
     binary = shutil.which(tool_python)
-    if not binary or os.environ.get("WT_SDK_PROFILE", "test") != "test":
+    if not binary or os.environ.get("WT_SDK_PROFILE", TEST_PROFILE) != TEST_PROFILE:
         raise SourceError("TRACE2EXP_WT_CONFIG")
-    required = ("WT_SDK_DB_URI", "WT_SDK_S3_ENDPOINT", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
-    if not all(os.environ.get(name) for name in required):
+    if not all(os.environ.get(name) for name in REQUIRED_ENV_VARS):
         raise SourceError("TRACE2EXP_WT_CONFIG")
-    env = dict(os.environ, WT_SDK_PROFILE="test")
+    env = dict(os.environ, WT_SDK_PROFILE=TEST_PROFILE)
     # Editable/source checkouts must work from the job directory, including
     # with a separate SDK interpreter. Avoid loading modules from the workspace.
     import_paths = [str(Path(__file__).resolve().parents[3])]
