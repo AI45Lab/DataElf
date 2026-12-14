@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from dataelf.tools.wt_serving import REQUIRED_ENV_VARS
+from dataelf.integrations.wt_serving import REQUIRED_ENV_VARS
 
 
 class ConfigurationError(ValueError):

@@ -6,7 +6,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr
 
-from dataelf.tools.wt_serving import (
+from dataelf.integrations.wt_serving import (
     IDENTIFIER,
     create_client,
     identifier,

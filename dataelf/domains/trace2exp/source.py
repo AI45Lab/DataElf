@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
-from dataelf.tools.wt_serving import (
+from dataelf.integrations.wt_serving import (
     REQUIRED_ENV_VARS,
     TEST_PROFILE,
     TEST_SERVING_TABLE,

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import sys
 
-from dataelf.tools.wt_serving import create_client, mute_sdk
+from dataelf.integrations.wt_serving import create_client, mute_sdk
 
 from .adapter import ServingAdapter, validate
 

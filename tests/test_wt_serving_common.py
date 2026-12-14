@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from dataelf.tools.wt_serving import (
+from dataelf.integrations.wt_serving import (
     REQUIRED_ENV_VARS,
     TEST_PROFILE,
     TEST_SERVING_TABLE,
@@ -26,7 +26,7 @@ from dataelf.tools.wt_serving import (
 def test_import_common_layer_does_not_load_sdk(tmp_path):
     root = Path(__file__).resolve().parents[1]
     probe = (
-        "import sys; import dataelf.tools.wt_serving as m; "
+        "import sys; import dataelf.integrations.wt_serving as m; "
         "assert 'wt_sdk' not in sys.modules and 'dldb' not in sys.modules; "
         "print(m.__file__)"
     )
@@ -39,7 +39,7 @@ def test_import_common_layer_does_not_load_sdk(tmp_path):
         timeout=15,
     )
     assert result.returncode == 0
-    assert Path(result.stdout.strip()) == root / "dataelf/tools/wt_serving/__init__.py"
+    assert Path(result.stdout.strip()) == root / "dataelf/integrations/wt_serving/__init__.py"
 
 
 def test_identifier_and_sql_literal():
@@ -102,7 +102,7 @@ def test_create_client_patches_catalog_and_checks_table(tmp_path, monkeypatch):
         **{key: "synthetic" for key in REQUIRED_ENV_VARS},
     }
     ok_script = (
-        "from dataelf.tools.wt_serving import ServingCatalog, create_client\n"
+        "from dataelf.integrations.wt_serving import ServingCatalog, create_client\n"
         "c = create_client()\n"
         "assert c.catalog_cls is ServingCatalog\n"
         "assert c.config.log_dldb_metrics_summary_on_close is False\n"
@@ -113,7 +113,7 @@ def test_create_client_patches_catalog_and_checks_table(tmp_path, monkeypatch):
     bad_env = {**env, "WT_SDK_SERVING_TABLE": "wind_tunnel_serving"}
     bad_script = (
         "import pytest\n"
-        "from dataelf.tools.wt_serving import create_client\n"
+        "from dataelf.integrations.wt_serving import create_client\n"
         "try:\n"
         "    create_client()\n"
         "except ValueError:\n"
@@ -162,7 +162,7 @@ def test_serving_catalog_is_read_only_and_scoped(monkeypatch):
 def test_layering_boundaries():
     root = Path(__file__).resolve().parents[1]
     forbidden_domain_names = ("ai_index", "finance", "trajectory_analysis", "trace2exp", "dataelf.domains")
-    for path in (root / "dataelf/tools").rglob("*.py"):
+    for path in (root / "dataelf/integrations").rglob("*.py"):
         text = path.read_text(encoding="utf-8")
         for token in forbidden_domain_names:
             assert token not in text, f"Forbidden domain reference {token!r} in {path}"

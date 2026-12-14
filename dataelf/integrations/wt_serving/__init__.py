@@ -1,4 +1,4 @@
-"""Minimal shared WT Serving read-only primitives."""
+"""Minimal shared WT Serving read-only integration primitives."""
 from __future__ import annotations
 
 from .catalog import TEST_SERVING_TABLE, ServingCatalog
