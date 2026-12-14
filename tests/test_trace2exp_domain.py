@@ -9,10 +9,12 @@ import yaml
 from pydantic import ValidationError
 
 from dataelf.config import DataElfConfig, ExplorerConfig, PiConfig, RuntimeConfig
+from dataelf.discovery.agent_resources import resolve_domain_resources
 from dataelf.discovery.contracts import JobSpec
 from dataelf.discovery.domain_registry import DomainRegistry
 from dataelf.discovery.entry import run_job
 from dataelf.domains.trace2exp import source
+from dataelf.domains.trace2exp.config import Trace2ExpConfig
 
 
 RAW = "raw/trace2exp/record.json"
@@ -45,7 +47,8 @@ def wt_record(monkeypatch):
     }
     calls = []
 
-    def acquire(workspace, parameters, *, tool_python):
+    def acquire(workspace, parameters, *, tool_python, profile="test"):
+        assert profile == "test"
         calls.append(parameters)
         assert (workspace / "job_spec.json").is_file()
         return row
@@ -84,6 +87,9 @@ if scenario.get("change_public_title"):
     public_path.write_text(json.dumps(notes))
 if scenario.get("omit"):
     (ws / scenario["omit"]).unlink()
+if scenario.get("overwrite_raw") is not None:
+    target, text = scenario["overwrite_raw"]
+    (ws / target).write_text(text, encoding="utf-8")
 print(json.dumps({{"type": "agent_end"}}))
 """, encoding="utf-8")
     binary.chmod(0o755)
@@ -175,6 +181,10 @@ def test_evidence_insufficient_is_completed_without_skills(config, wt_record):
     ({"change_public_title": True}, "DOMAIN_REVIEW_FAILED"),
     ({"omit": INDEX}, "OUTPUT_CONTRACT_FAILED"),
     ({"omit": PUBLIC}, "OUTPUT_CONTRACT_FAILED"),
+    ({"omit": RESULT}, "OUTPUT_CONTRACT_FAILED"),
+    ({"overwrite_raw": [RESULT, ""]}, "OUTPUT_CONTRACT_FAILED"),
+    ({"overwrite_raw": [RESULT, "{not-valid-json"]}, "OUTPUT_CONTRACT_FAILED"),
+    ({"overwrite_raw": [RESULT, '{"status": "extracted", "experiences": "not-a-list"}']}, "OUTPUT_CONTRACT_FAILED"),
 ])
 def test_invalid_delivery_is_rejected(config, wt_record, scenario, expected_code):
     job = analyze(config, {"status": "extracted", "experiences": [EXPERIENCE]}, **scenario)
@@ -213,3 +223,42 @@ def test_persist_raw_trace_opt_in(config, wt_record):
     raw_snapshot = json.loads((Path(job.workspace_path) / RAW).read_text())
     assert raw_snapshot["chosen_trace"] == row["chosen_trace"]
     assert raw_snapshot["chosen_trace_sha256"].startswith("sha256:")
+
+
+def test_normalize_spec_preserves_explicit_outputs_and_rejects_invalid(config):
+    plugin = DomainRegistry().load_plugin("trace2exp", config)
+    default_spec = plugin.normalize_spec(JobSpec(domain="trace2exp", objective="extract"))
+    assert default_spec.requested_outputs == ["public_notes", "extraction", "experience_index"]
+
+    subset_spec = plugin.normalize_spec(
+        JobSpec(domain="trace2exp", objective="extract", requested_outputs=["public_notes", "public_notes"])
+    )
+    assert subset_spec.requested_outputs == ["public_notes"]
+
+    with pytest.raises(ValueError):
+        plugin.normalize_spec(JobSpec(domain="trace2exp", objective="extract", requested_outputs=["unknown"]))
+    with pytest.raises(ValueError):
+        plugin.normalize_spec(JobSpec(domain="trace2exp", objective="extract", inputs={"path": "x"}))
+
+
+def test_config_env_overrides(config, monkeypatch):
+    monkeypatch.setenv("DATAELF_TRACE2EXP_TOOL_PYTHON", sys.executable)
+    monkeypatch.setenv("WT_SDK_PROFILE", "test")
+    parsed = Trace2ExpConfig.from_mapping({"tool_python": "/nonexistent/python"})
+    assert parsed.tool_python == sys.executable
+    assert parsed.profile == "test"
+
+    monkeypatch.setenv("WT_SDK_PROFILE", "production")
+    with pytest.raises(ValidationError):
+        DomainRegistry().load_plugin("trace2exp", config)
+
+
+def test_trace2exp_skill_is_not_loaded_for_other_domains(config):
+    registry = DomainRegistry()
+    trace2exp_root = registry.domain_path("trace2exp")
+    for other_domain in ("finance", "trajectory_analysis"):
+        plugin = registry.load_plugin(other_domain, config)
+        spec = JobSpec(domain=other_domain, objective="check isolation")
+        resources = resolve_domain_resources(registry.domain_path(other_domain), plugin, spec, config)
+        assert all(not p.is_relative_to(trace2exp_root) for p in resources.skills)
+        assert all(not p.is_relative_to(trace2exp_root) for p in resources.extensions)

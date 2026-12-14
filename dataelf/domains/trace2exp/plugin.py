@@ -71,7 +71,7 @@ def _checksum(path: Path) -> str:
 class Trace2ExpPlugin:
     def __init__(self, config: DataElfConfig, manifest: DomainManifest):
         self.manifest = manifest
-        self.settings = Trace2ExpConfig.model_validate(config.domain_config(manifest.domain))
+        self.settings = Trace2ExpConfig.from_mapping(config.domain_config(manifest.domain))
 
     def normalize_spec(self, spec: JobSpec) -> JobSpec:
         if spec.inputs:
@@ -80,9 +80,10 @@ class Trace2ExpPlugin:
         if set(spec.requested_outputs) - set(outputs):
             raise ValueError("trace2exp produces public_notes, extraction and experience_index")
         filters = source.Filters.model_validate(spec.parameters)
+        requested = list(dict.fromkeys(spec.requested_outputs)) if spec.requested_outputs else outputs
         return spec.model_copy(update={
             "parameters": filters.model_dump(exclude_none=True),
-            "requested_outputs": outputs,
+            "requested_outputs": requested,
         })
 
     def prepare(self, spec: JobSpec, workspace_path: str, config: DataElfConfig) -> StageResult:
@@ -93,7 +94,12 @@ class Trace2ExpPlugin:
         try:
             for folder in self.manifest.workspace_dirs:
                 resolve_workspace_path(workspace, folder).mkdir(parents=True, exist_ok=True)
-            row = source.acquire(workspace, spec.parameters, tool_python=self.settings.tool_python)
+            row = source.acquire(
+                workspace,
+                spec.parameters,
+                tool_python=self.settings.tool_python,
+                profile=self.settings.profile,
+            )
             artifacts = []
             raw_payload = _raw_snapshot(row, include_trace=self.settings.persist_raw_trace)
             for relative, kind, payload in (

@@ -11,7 +11,7 @@ uv pip install -e '.[trajectory]'
 dataelf setup
 ```
 
-按根 README 配置 Pi 模型和模型凭据。在启动 DataElf 的环境中提供 `WT_SDK_DB_URI`、`WT_SDK_S3_ENDPOINT`、`AWS_ACCESS_KEY_ID` 和 `AWS_SECRET_ACCESS_KEY`。WT 使用 test profile。默认用 DataElf 的 Python 运行读取进程；如 SDK 安装在另一环境，可将 `domains.trace2exp.tool_python` 设为该 Python 3.11+ 解释器的路径，该环境也需要能导入 DataElf 的依赖。
+按根 README 配置 Pi 模型和模型凭据。在启动 DataElf 的环境中提供 `WT_SDK_DB_URI`、`WT_SDK_S3_ENDPOINT`、`AWS_ACCESS_KEY_ID` 和 `AWS_SECRET_ACCESS_KEY`。WT 使用 test profile（可通过 `WT_SDK_PROFILE` 覆盖，但只允许 `test`）。默认用 DataElf 的 Python 运行读取进程；如 SDK 安装在另一环境，可将 `domains.trace2exp.tool_python`（或环境变量 `DATAELF_TRACE2EXP_TOOL_PYTHON`）设为该 Python 3.11+ 解释器的路径，该环境也需要能导入 DataElf 的依赖。
 
 ```bash
 dataelf run --domain trace2exp --workflow-policy legacy \

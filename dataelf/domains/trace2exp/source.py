@@ -127,15 +127,15 @@ def _select_one(client, filters: Filters) -> dict:
     return validate_row(rows[0], filters)
 
 
-def acquire(workspace: Path, parameters: dict, *, tool_python: str) -> dict:
+def acquire(workspace: Path, parameters: dict, *, tool_python: str, profile: str = TEST_PROFILE) -> dict:
     """Run the SDK in a separate interpreter and keep its diagnostics out of the workspace."""
     filters = Filters.model_validate(parameters)
     binary = shutil.which(tool_python)
-    if not binary or os.environ.get("WT_SDK_PROFILE", TEST_PROFILE) != TEST_PROFILE:
+    if not binary or profile != TEST_PROFILE or os.environ.get("WT_SDK_PROFILE", profile) != TEST_PROFILE:
         raise SourceError("TRACE2EXP_WT_CONFIG")
     if not all(os.environ.get(name) for name in REQUIRED_ENV_VARS):
         raise SourceError("TRACE2EXP_WT_CONFIG")
-    env = dict(os.environ, WT_SDK_PROFILE=TEST_PROFILE)
+    env = dict(os.environ, WT_SDK_PROFILE=profile)
     # Editable/source checkouts must work from the job directory, including
     # with a separate SDK interpreter. Avoid loading modules from the workspace.
     import_paths = [str(Path(__file__).resolve().parents[3])]

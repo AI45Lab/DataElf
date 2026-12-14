@@ -106,3 +106,7 @@ def test_sdk_process_returns_large_trace_and_suppresses_diagnostics(tmp_path, mo
     assert "test-secret" not in json.dumps(row)
     assert capfd.readouterr() == ("", "")
     assert list(workspace.iterdir()) == []
+
+    with pytest.raises(SourceError) as err:
+        acquire(workspace, {"reward": 0}, tool_python=sys.executable, profile="production")
+    assert err.value.code == "TRACE2EXP_WT_CONFIG"
