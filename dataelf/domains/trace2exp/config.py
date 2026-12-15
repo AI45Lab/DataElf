@@ -18,6 +18,7 @@ class Trace2ExpConfig(BaseModel):
     profile: Literal["test"] = "test"
     tool_python: str = Field(default_factory=lambda: sys.executable, min_length=1)
     persist_raw_trace: bool = False
+    compact_workspace: bool = True
     modeling: ModelingConfig = Field(default_factory=ModelingConfig)
 
     @classmethod

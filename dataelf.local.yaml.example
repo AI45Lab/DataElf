@@ -38,6 +38,7 @@ domains:
   trace2exp:
     profile: test
     persist_raw_trace: false
+    compact_workspace: true
     modeling:
       enabled: false
   finance:

@@ -265,7 +265,6 @@ def _render(workspace: Path) -> tuple[Extraction, dict[Path, str]]:
         result,
         {record_id: trajectory},
         created_at=created_at,
-        evidence_file=TRAJECTORY.as_posix(),
     )
     return rendered.extraction, rendered.files
 

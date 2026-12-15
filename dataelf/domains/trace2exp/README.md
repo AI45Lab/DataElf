@@ -27,7 +27,8 @@ dataelf run --domain trace2exp --workflow-policy legacy \
 |---|---|
 | `experience/exp-public-api.json` | 主要交付。与 `exp-public-api-samples.json` 相同的顶层 JSON 数组，一条经验对应一条笔记 |
 | `raw/trace2exp/record.json` | WT 记录的元数据及 `chosen_trace_sha256` / `chosen_trace_bytes` 摘要快照（避免与规范化轨迹双份落盘；如需保留完整原始轨迹，可设 `domains.trace2exp.persist_raw_trace: true`） |
-| `tables/trace2exp/trajectory.json` | Pi 的输入，含记录定位信息（含 `step_id`、`created_at`）、环境、模型、reward、轨迹摘要、完整轨迹和来源状态 |
+| `tables/trace2exp/trajectory.json` | 临时规范化轨迹，含记录定位信息（含 `step_id`、`created_at`）、环境、模型、reward、轨迹摘要、完整轨迹和来源状态（审核通过后默认清理，仅在 `compact_workspace: false` 时保留） |
+| `tables/trace2exp/trajectory_outline.json` | 面向 Pi 的临时紧凑摘要视图（跳过冗长 `system` 模板并保留原始 RFC 6901 pointer，严格控制在 24KB 内；审核通过后默认清理） |
 | `results/extraction.json` | Pi 的结构化抽取底稿。每项含适用条件、经验正文和可回查的证据，`note` 提供标题、步骤及观察结果 |
 | `experience/index.yaml` | 当前 job 的经验目录，按环境和标签检索 |
 | `experience/<env_type>/<name>/SKILL.md` | 每条经验的 Markdown 正文，文件头记录来源和证据 |
@@ -41,6 +42,6 @@ Pi 从轨迹内容提取经验，reward 仅作为样本背景。每项证据包�
 DATAELF_JOB_WORKSPACE=/absolute/path/to/job python -m dataelf.domains.trace2exp.delivery
 ```
 
-每次 CLI 调用只处理一条 WT 记录。取数、Pi 抽取、导出、审核按顺序执行。处理多条轨迹时，可以用不同的 `record_id` 分别启动独立的 CLI 进程，各 job 写入自己的 workspace。
+每次 CLI 调用只处理一条 WT 记录。取数、Pi 抽取、导出、审核按顺序执行。默认开启 `domains.trace2exp.compact_workspace: true`：审核通过后自动清理空目录（如 `artifacts/`、`notes/`、`scripts/`）、临时本地轨迹文件（`tables/trace2exp/*`）以及体积庞大的重复 Pi 流式日志（`logs/pi_events.jsonl`、`logs/pi_stdout.log`，同时生成轻量的 `logs/pi_summary.json`），使每个成功 workspace 聚焦于 `experience/` 核心产物与轻量溯源摘要；任务失败时保留全部现场便于排障，也可通过 `compact_workspace: false` 关闭自动清理。处理多条轨迹时，可以用不同的 `record_id` 分别启动独立的 CLI 进程，各 job 写入自己的 workspace。
 
 随插件安装的 `pi/skills/trace2exp/SKILL.md` 指导 Pi 抽取；从数据中产生的经验保存在本次 workspace 的 `experience/` 下。

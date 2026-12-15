@@ -15,6 +15,7 @@ from dataelf.discovery.domain_registry import DomainRegistry
 from dataelf.discovery.entry import run_job
 from dataelf.domains.trace2exp import source
 from dataelf.domains.trace2exp.config import Trace2ExpConfig
+from dataelf.domains.trace2exp.outline import MAX_OUTLINE_BYTES, OUTLINE, build_outline
 
 
 RAW = "raw/trace2exp/record.json"
@@ -132,12 +133,14 @@ def test_single_record_extraction_through_pi(config, wt_record):
     assert raw_snapshot["created_at"] == "2026-12-10T08:00:00Z"
     assert raw_snapshot["chosen_trace_sha256"].startswith("sha256:")
     assert raw_snapshot["chosen_trace_bytes"] > 0
-    trajectory = json.loads((ws / TRAJECTORY).read_text())
-    assert trajectory["record_id"] == row["id"]
-    assert trajectory["step_id"] == "step-3"
-    assert trajectory["created_at"] == "2026-12-10T08:00:00Z"
-    assert trajectory["trace_sha256"] == raw_snapshot["chosen_trace_sha256"]
-    assert trajectory["chosen_trace"] == row["chosen_trace"]
+    # Default compact_workspace=True prunes temporary trace copies, bulky logs, and empty dirs after review passes.
+    assert not (ws / TRAJECTORY).exists()
+    assert not (ws / OUTLINE).exists()
+    assert not (ws / "tables").exists()
+    assert not (ws / "logs/pi_events.jsonl").exists()
+    assert not (ws / "logs/pi_stdout.log").exists()
+    assert (ws / "logs/pi_summary.json").is_file()
+    assert [p.relative_to(ws).as_posix() for p in ws.rglob("*") if p.is_dir() and not any(p.iterdir())] == []
     assert json.loads((ws / RESULT).read_text()) == result
     skills = [Path("experience/example") / e["name"] / "SKILL.md" for e in result["experiences"]]
     for item, path in zip(result["experiences"], skills, strict=True):
@@ -150,7 +153,7 @@ def test_single_record_extraction_through_pi(config, wt_record):
     assert any(note["title"] == recovery["note"]["title"] for note in notes)
     assert json.loads((ws / "workspace_index.json").read_text())["result_ids"] == names
     inventory = json.loads((ws / "artifact_manifest.json").read_text())["artifacts"]
-    assert {RAW, TRAJECTORY, RESULT, INDEX, *(p.as_posix() for p in skills)} <= {a["path"] for a in inventory}
+    assert {RAW, TRAJECTORY, OUTLINE, RESULT, INDEX, *(p.as_posix() for p in skills)} <= {a["path"] for a in inventory}
     public_artifact, = [a for a in inventory if a["path"] == PUBLIC]
     assert public_artifact["role"] == "output"
     assert public_artifact["media_type"] == "application/json"
@@ -177,6 +180,7 @@ def test_evidence_insufficient_is_completed_without_skills(config, wt_record):
 @pytest.mark.parametrize("scenario, expected_code", [
     ({"tamper_with": RAW}, "DOMAIN_REVIEW_FAILED"),
     ({"tamper_with": TRAJECTORY}, "DOMAIN_REVIEW_FAILED"),
+    ({"tamper_with": OUTLINE}, "DOMAIN_REVIEW_FAILED"),
     ({"break_reference": True}, "DOMAIN_REVIEW_FAILED"),
     ({"change_public_title": True}, "DOMAIN_REVIEW_FAILED"),
     ({"omit": INDEX}, "OUTPUT_CONTRACT_FAILED"),
@@ -225,6 +229,26 @@ def test_persist_raw_trace_opt_in(config, wt_record):
     assert raw_snapshot["chosen_trace_sha256"].startswith("sha256:")
 
 
+def test_compact_workspace_opt_out_preserves_intermediate_files(config, wt_record):
+    row, _ = wt_record
+    keep_all = config.model_copy(update={"domains": {"trace2exp": {"compact_workspace": False}}})
+    job = analyze(keep_all, {"status": "extracted", "experiences": [EXPERIENCE]})
+    assert job.status == "completed", job.error_message
+    ws = Path(job.workspace_path)
+    raw_snapshot = json.loads((ws / RAW).read_text())
+    trajectory = json.loads((ws / TRAJECTORY).read_text())
+    assert trajectory["record_id"] == row["id"]
+    assert trajectory["step_id"] == "step-3"
+    assert trajectory["created_at"] == "2026-12-10T08:00:00Z"
+    assert trajectory["trace_sha256"] == raw_snapshot["chosen_trace_sha256"]
+    assert trajectory["chosen_trace"] == row["chosen_trace"]
+    outline = json.loads((ws / OUTLINE).read_text())
+    assert outline["record_id"] == row["id"]
+    assert outline["message_count"] == 2
+    assert outline["entries"][0]["pointer"] == "/chosen_trace/0/content"
+    assert (ws / "logs/pi_events.jsonl").is_file()
+
+
 def test_normalize_spec_preserves_explicit_outputs_and_rejects_invalid(config):
     plugin = DomainRegistry().load_plugin("trace2exp", config)
     default_spec = plugin.normalize_spec(JobSpec(domain="trace2exp", objective="extract"))
@@ -262,3 +286,33 @@ def test_trace2exp_skill_is_not_loaded_for_other_domains(config):
         resources = resolve_domain_resources(registry.domain_path(other_domain), plugin, spec, config)
         assert all(not p.is_relative_to(trace2exp_root) for p in resources.skills)
         assert all(not p.is_relative_to(trace2exp_root) for p in resources.extensions)
+
+
+def test_build_outline_compacts_large_trace_and_preserves_pointers():
+    trace = [
+        {"role": "system", "content": "Huge system prompt " * 500},
+        {"role": "user", "content": "Solve task X"},
+    ]
+    for i in range(120):
+        trace.append({
+            "role": "assistant",
+            "content": [{"type": "text", "text": f"Step {i} reasoning"}],
+            "tool_calls": [{"function": {"name": "Bash", "arguments": json.dumps({"command": f"echo {i}"})}}],
+        })
+        trace.append({
+            "role": "tool",
+            "content": ("padding " * 100) + (f"ERROR at step {i}" if i % 10 == 0 else "ok"),
+        })
+    normalized = {
+        "record_id": "rec-big", "job_id": "j", "session_id": "s",
+        "env_type": "harbor", "env_name": "harbor", "agent_model": "m",
+        "reward": 0.0, "is_truncated": True, "is_session_completed": True,
+        "chosen_trace": trace,
+    }
+    outline = build_outline(normalized)
+    encoded = json.dumps(outline, ensure_ascii=False, indent=2).encode("utf-8")
+    assert len(encoded) <= MAX_OUTLINE_BYTES
+    assert outline["skipped_system_indices"] == [0]
+    assert outline["omitted_entries"] > 0
+    assert outline["entries"][0]["pointer"] == "/chosen_trace/1/content"
+    assert any(e.get("pointer", "").endswith("/content/0/text") for e in outline["entries"])

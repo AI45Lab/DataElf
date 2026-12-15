@@ -16,6 +16,7 @@ from dataelf.schemas import new_id, now_utc
 from . import source
 from .config import Trace2ExpConfig
 from .delivery import INDEX, PUBLIC_NOTES, RESULT, DeliveryError, Extraction, verify_delivery
+from .outline import OUTLINE, build_outline
 from .prompt import extraction_prompt
 from .public_notes import PublicNotes
 
@@ -68,6 +69,80 @@ def _checksum(path: Path) -> str:
         return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _summarize_pi_events(events_path: Path) -> dict | None:
+    if not events_path.is_file() or events_path.is_symlink():
+        return None
+    tool_calls = 0
+    turns = 0
+    last_stop = None
+    last_usage: dict = {}
+    try:
+        with events_path.open("r", encoding="utf-8") as stream:
+            for line in stream:
+                if '"tool_execution_start"' in line:
+                    tool_calls += 1
+                elif '"turn_end"' in line:
+                    turns += 1
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if event.get("type") == "turn_end":
+                        msg = event.get("message") or {}
+                        last_stop = msg.get("stopReason")
+                        last_usage = msg.get("usage") or {}
+    except OSError:
+        return None
+    return {
+        "turns": turns,
+        "tool_calls": tool_calls,
+        "last_stop_reason": last_stop,
+        "last_usage": last_usage,
+    }
+
+
+def compact_workspace(workspace: Path) -> None:
+    """Prune temporary trace copies, bulky duplicate Pi logs, and empty directories after review passes."""
+    events_path = resolve_workspace_path(workspace, "logs/pi_events.jsonl")
+    summary = _summarize_pi_events(events_path)
+    if summary is not None:
+        summary_path = resolve_workspace_path(workspace, "logs/pi_summary.json")
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    removable_files = (
+        TRAJECTORY,
+        OUTLINE,
+        "logs/pi_events.jsonl",
+        "logs/pi_stdout.log",
+        "logs/pi_env_redacted.json",
+    )
+    for relative in removable_files:
+        path = resolve_workspace_path(workspace, relative)
+        if path.is_file() and not path.is_symlink():
+            path.unlink()
+
+    stderr_path = resolve_workspace_path(workspace, "logs/pi_stderr.log")
+    if stderr_path.is_file() and not stderr_path.is_symlink() and stderr_path.stat().st_size == 0:
+        stderr_path.unlink()
+
+    # Remove empty directories bottom-up (e.g. unused core artifacts/notes/scripts and emptied tables/).
+    # Preserve reviews/ because core writes reviews/quality_review.json right after review() returns.
+    root = workspace.resolve()
+    keep_dirs = {root / "reviews"}
+    dirs = sorted(
+        (p for p in root.rglob("*") if p.is_dir() and not p.is_symlink() and p not in keep_dirs),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    )
+    for folder in dirs:
+        try:
+            if not any(folder.iterdir()):
+                folder.rmdir()
+        except OSError:
+            pass
+
+
 class Trace2ExpPlugin:
     def __init__(self, config: DataElfConfig, manifest: DomainManifest):
         self.manifest = manifest
@@ -102,9 +177,12 @@ class Trace2ExpPlugin:
             )
             artifacts = []
             raw_payload = _raw_snapshot(row, include_trace=self.settings.persist_raw_trace)
+            normalized = _normalize(row)
+            outline_payload = build_outline(normalized)
             for relative, kind, payload in (
                 (RAW, "wt_record", raw_payload),
-                (TRAJECTORY, "trajectory", _normalize(row)),
+                (TRAJECTORY, "trajectory", normalized),
+                (OUTLINE, "trajectory_outline", outline_payload),
             ):
                 path = resolve_workspace_path(workspace, relative)
                 with path.open("w", encoding="utf-8") as stream:
@@ -144,7 +222,7 @@ class Trace2ExpPlugin:
         workspace = Path(workspace_path)
         try:
             prepared = {ref.path: ref.checksum for ref in job.artifacts if ref.producer_stage == "domain_prepare"}
-            for relative in (RAW, TRAJECTORY):
+            for relative in (RAW, TRAJECTORY, OUTLINE):
                 if _checksum(resolve_workspace_path(workspace, relative)) != prepared.get(relative):
                     raise DeliveryError(f"Prepared WT evidence changed: {relative}")
             extraction = verify_delivery(workspace)
@@ -152,6 +230,8 @@ class Trace2ExpPlugin:
             # Validation exceptions may embed values from the trace.
             message = str(exc) if isinstance(exc, DeliveryError) else f"Invalid extraction or unreadable artifact ({type(exc).__name__})."
             return ReviewResult(review_id=new_id("review"), job_id=job.job_id, status="failed", warnings=[message])
+        if self.settings.compact_workspace:
+            compact_workspace(workspace)
         return ReviewResult(review_id=new_id("review"), job_id=job.job_id, status="pass",
                             metrics={"experience_count": len(extraction.experiences), "extraction_status": extraction.status})
 
