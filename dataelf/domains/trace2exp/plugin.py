@@ -101,15 +101,31 @@ def _summarize_pi_events(events_path: Path) -> dict | None:
     }
 
 
-def compact_workspace(workspace: Path) -> None:
-    """Prune temporary trace copies, bulky duplicate Pi logs, and empty directories after review passes."""
+def compact_workspace(workspace: Path, artifacts: list[ArtifactRef] | None = None) -> set[str]:
+    """Prune temporary trace copies, bulky duplicate Pi logs, and empty directories after review passes.
+
+    When ``artifacts`` (``job.artifacts``) is provided, its references are updated in place
+    so that the manifest and filesystem stay consistent at finalization.
+    """
+    summary_ref: ArtifactRef | None = None
     events_path = resolve_workspace_path(workspace, "logs/pi_events.jsonl")
     summary = _summarize_pi_events(events_path)
     if summary is not None:
-        summary_path = resolve_workspace_path(workspace, "logs/pi_summary.json")
+        summary_rel = "logs/pi_summary.json"
+        summary_path = resolve_workspace_path(workspace, summary_rel)
         summary_path.parent.mkdir(parents=True, exist_ok=True)
         summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        summary_ref = ArtifactRef(
+            artifact_id="pi_summary",
+            kind="pi_summary",
+            path=summary_rel,
+            role="log",
+            producer_stage="domain_review",
+            media_type="application/json",
+            checksum=_checksum(summary_path),
+        )
 
+    removed: set[str] = set()
     removable_files = (
         TRAJECTORY,
         OUTLINE,
@@ -121,10 +137,18 @@ def compact_workspace(workspace: Path) -> None:
         path = resolve_workspace_path(workspace, relative)
         if path.is_file() and not path.is_symlink():
             path.unlink()
+            removed.add(relative)
 
-    stderr_path = resolve_workspace_path(workspace, "logs/pi_stderr.log")
+    stderr_rel = "logs/pi_stderr.log"
+    stderr_path = resolve_workspace_path(workspace, stderr_rel)
     if stderr_path.is_file() and not stderr_path.is_symlink() and stderr_path.stat().st_size == 0:
         stderr_path.unlink()
+        removed.add(stderr_rel)
+
+    if artifacts is not None:
+        artifacts[:] = [ref for ref in artifacts if ref.path not in removed]
+        if summary_ref is not None and all(ref.path != summary_ref.path for ref in artifacts):
+            artifacts.append(summary_ref)
 
     # Remove empty directories bottom-up (e.g. unused core artifacts/notes/scripts and emptied tables/).
     # Preserve reviews/ because core writes reviews/quality_review.json right after review() returns.
@@ -141,6 +165,7 @@ def compact_workspace(workspace: Path) -> None:
                 folder.rmdir()
         except OSError:
             pass
+    return removed
 
 
 class Trace2ExpPlugin:
@@ -231,7 +256,7 @@ class Trace2ExpPlugin:
             message = str(exc) if isinstance(exc, DeliveryError) else f"Invalid extraction or unreadable artifact ({type(exc).__name__})."
             return ReviewResult(review_id=new_id("review"), job_id=job.job_id, status="failed", warnings=[message])
         if self.settings.compact_workspace:
-            compact_workspace(workspace)
+            compact_workspace(workspace, job.artifacts)
         return ReviewResult(review_id=new_id("review"), job_id=job.job_id, status="pass",
                             metrics={"experience_count": len(extraction.experiences), "extraction_status": extraction.status})
 

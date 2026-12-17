@@ -153,7 +153,13 @@ def test_single_record_extraction_through_pi(config, wt_record):
     assert any(note["title"] == recovery["note"]["title"] for note in notes)
     assert json.loads((ws / "workspace_index.json").read_text())["result_ids"] == names
     inventory = json.loads((ws / "artifact_manifest.json").read_text())["artifacts"]
-    assert {RAW, TRAJECTORY, OUTLINE, RESULT, INDEX, *(p.as_posix() for p in skills)} <= {a["path"] for a in inventory}
+    manifest_paths = {a["path"] for a in inventory}
+    assert all((ws / a["path"]).is_file() for a in inventory)
+    assert {RAW, RESULT, INDEX, "logs/pi_summary.json", *(p.as_posix() for p in skills)} <= manifest_paths
+    assert manifest_paths.isdisjoint({TRAJECTORY, OUTLINE, "logs/pi_events.jsonl", "logs/pi_stdout.log", "logs/pi_stderr.log"})
+    summary_artifact, = [a for a in inventory if a["path"] == "logs/pi_summary.json"]
+    assert summary_artifact["role"] == "log"
+    assert summary_artifact["producer_stage"] == "domain_review"
     public_artifact, = [a for a in inventory if a["path"] == PUBLIC]
     assert public_artifact["role"] == "output"
     assert public_artifact["media_type"] == "application/json"
@@ -247,6 +253,10 @@ def test_compact_workspace_opt_out_preserves_intermediate_files(config, wt_recor
     assert outline["message_count"] == 2
     assert outline["entries"][0]["pointer"] == "/chosen_trace/0/content"
     assert (ws / "logs/pi_events.jsonl").is_file()
+    inventory = json.loads((ws / "artifact_manifest.json").read_text())["artifacts"]
+    manifest_paths = {a["path"] for a in inventory}
+    assert all((ws / a["path"]).is_file() for a in inventory)
+    assert {RAW, TRAJECTORY, OUTLINE, "logs/pi_events.jsonl", "logs/pi_stdout.log"} <= manifest_paths
 
 
 def test_normalize_spec_preserves_explicit_outputs_and_rejects_invalid(config):
