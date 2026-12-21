@@ -60,15 +60,16 @@ CLI / API
 - `dataelf/discovery/`
 - `dataelf/stores/`
 - `dataelf/tools/`
+- `dataelf/integrations/`（外部系统适配层，仅供多个 domain 共享只读/连接器原语，不含领域业务逻辑）
 - 任何未来在 `dataelf/` 下新建的、不属于 `domains/` 的子模块（例如 `dataelf/ontology/`）
 
 验证命令（CI 可执行）：
 
 ```bash
-grep -rn "ai_index\|finance\|trajectory_analysis" \
+grep -rn "ai_index\|finance\|trajectory_analysis\|trace2exp" \
   dataelf/discovery/ dataelf/ontology/ \
   dataelf/cli.py dataelf/config.py dataelf/schemas.py \
-  dataelf/stores/ dataelf/tools/ 2>/dev/null
+  dataelf/stores/ dataelf/tools/ dataelf/integrations/ 2>/dev/null
 # 必须返回空
 ```
 

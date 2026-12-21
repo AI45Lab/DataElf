@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from dataelf.integrations.wt_serving import REQUIRED_ENV_VARS
+
 
 class ConfigurationError(ValueError):
     """Messages contain field names and fixed reasons only."""
@@ -61,7 +63,7 @@ class TrajectoryConfig(BaseModel):
         if Path(self.skill_path).name != "SKILL.md" or Path(self.skill_path).parent.name != "wt-serving-query":
             raise ConfigurationError("skill_path: wt_serving_query_required")
         env = {"DATAELF_TRAJECTORY_TOOL_PYTHON": str(Path(binary).absolute()), "WT_SDK_PROFILE": self.profile}
-        for name in ("WT_SDK_DB_URI", "WT_SDK_S3_ENDPOINT", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        for name in REQUIRED_ENV_VARS:
             value = os.environ.get(name)
             if not value or any(c in value for c in ('\x00', '\n', '\r')):
                 raise ConfigurationError(name + ": required")
