@@ -14,15 +14,26 @@ from dataelf.discovery.contracts import (
 from dataelf.schemas import new_id, now_utc
 
 from . import source
+from .ace_runner import (
+    ACE_METRICS,
+    JOB_MANIFEST,
+    PLAYBOOK_JSON,
+    PLAYBOOK_MD,
+    AceJobModeler,
+)
 from .config import Trace2ExpConfig
 from .delivery import INDEX, PUBLIC_NOTES, RESULT, DeliveryError, Extraction, verify_delivery
 from .outline import OUTLINE, build_outline
-from .prompt import extraction_prompt
+from .prompt import extraction_prompt, job_playbook_prompt
 from .public_notes import PublicNotes
 
 
 RAW = "raw/trace2exp/record.json"
 TRAJECTORY = "tables/trace2exp/trajectory.json"
+
+
+def _is_job_playbook_mode(spec: JobSpec) -> bool:
+    return spec.parameters.get("mode") == "job_playbook"
 
 
 def _trace_digest(trace: object) -> tuple[str, int]:
@@ -38,12 +49,17 @@ def _raw_snapshot(row: dict, *, include_trace: bool) -> dict:
     return snapshot
 
 
-def _normalize(row: dict) -> dict:
-    env_name = row.get("env_name")
+def _normalize_env_type(env_name: object) -> str:
     if env_name is not None and not isinstance(env_name, str):
         raise ValueError("Invalid WT environment name")
     env_type = re.sub(r"[-_]env(?:ironment)?$", "", (env_name or "").lower())
     env_type = re.sub(r"[^a-z0-9]+", "_", env_type).strip("_")
+    return env_type[:64].rstrip("_") or "wt_serving"
+
+
+def _normalize(row: dict) -> dict:
+    env_name = row.get("env_name")
+    env_type = _normalize_env_type(env_name)
     trace = row.get("chosen_trace")
     trace_sha256, _ = _trace_digest(trace)
     return {
@@ -53,7 +69,7 @@ def _normalize(row: dict) -> dict:
         "session_id": row.get("session_id"),
         "step_id": row.get("step_id"),
         "created_at": row.get("created_at"),
-        "env_type": env_type[:64].rstrip("_") or "wt_serving",
+        "env_type": env_type,
         "env_name": env_name,
         "agent_model": row.get("agent_model"),
         "reward": row.get("reward"),
@@ -129,6 +145,9 @@ def compact_workspace(workspace: Path, artifacts: list[ArtifactRef] | None = Non
     removable_files = (
         TRAJECTORY,
         OUTLINE,
+        PLAYBOOK_JSON,
+        PLAYBOOK_MD,
+        "tables/trace2exp/checkpoint.json",
         "logs/pi_events.jsonl",
         "logs/pi_stdout.log",
         "logs/pi_env_redacted.json",
@@ -187,13 +206,57 @@ class Trace2ExpPlugin:
         })
 
     def prepare(self, spec: JobSpec, workspace_path: str, config: DataElfConfig) -> StageResult:
-        if self.settings.modeling.enabled or spec.modeling_strategy is not None:
-            return StageResult(status="failed", error_code="TRACE2EXP_MODELING_UNSUPPORTED",
-                               error_message="Run trace2exp with modeling disabled.")
+        del config
+        job_mode = _is_job_playbook_mode(spec)
+        if not job_mode and (self.settings.modeling.enabled or spec.modeling_strategy is not None):
+            return StageResult(
+                status="failed",
+                error_code="TRACE2EXP_MODELING_UNSUPPORTED",
+                error_message="Run trace2exp single-record mode with modeling disabled.",
+            )
         workspace = Path(workspace_path)
         try:
             for folder in self.manifest.workspace_dirs:
                 resolve_workspace_path(workspace, folder).mkdir(parents=True, exist_ok=True)
+
+            if job_mode:
+                rows, fetch_stats = source.acquire_job_metadata(
+                    workspace,
+                    spec.parameters,
+                    profile=self.settings.profile,
+                )
+                first = rows[0] if rows else {}
+                manifest_payload = {
+                    "prepared_at": now_utc().isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                    "job_id": spec.parameters["job_id"],
+                    "env_type": _normalize_env_type(first.get("env_name")),
+                    "env_name": first.get("env_name"),
+                    "harness": first.get("harness"),
+                    "agent_model": first.get("agent_model"),
+                    "fetch_stats": fetch_stats,
+                    "rows": rows,
+                }
+                manifest_path = resolve_workspace_path(workspace, JOB_MANIFEST)
+                with manifest_path.open("w", encoding="utf-8") as stream:
+                    json.dump(manifest_payload, stream, ensure_ascii=False, allow_nan=False, indent=2)
+                    stream.write("\n")
+                return StageResult(
+                    status="completed",
+                    artifacts=[
+                        ArtifactRef(
+                            artifact_id="wt_job_manifest",
+                            kind="wt_job_manifest",
+                            path=JOB_MANIFEST,
+                            role="input",
+                            producer_stage="domain_prepare",
+                            media_type="application/json",
+                            checksum=_checksum(manifest_path),
+                            provenance={"table": source.TABLE, "filters": spec.parameters},
+                        )
+                    ],
+                    context={"mode": "job_playbook", "fetch_stats": fetch_stats},
+                )
+
             row = source.acquire(
                 workspace,
                 spec.parameters,
@@ -226,13 +289,20 @@ class Trace2ExpPlugin:
                                error_message=f"Could not prepare the WT input ({type(exc).__name__}).")
         return StageResult(status="completed", artifacts=artifacts)
 
-    def create_modeler(self, spec: JobSpec, config: DataElfConfig) -> None:
+    def create_modeler(self, spec: JobSpec, config: DataElfConfig) -> AceJobModeler | None:
+        del config
+        if _is_job_playbook_mode(spec):
+            return AceJobModeler(self.settings)
         return None
 
     def build_prompt(self, job: DiscoveryJob, context: DiscoveryContext) -> str:
+        del context
+        if _is_job_playbook_mode(job.spec):
+            return job_playbook_prompt()
         return extraction_prompt()
 
     def output_contract(self, spec: JobSpec) -> OutputContract:
+        del spec
         return OutputContract(contract_id="trace2exp.extraction", artifacts=[
             OutputArtifactSpec(artifact_id="public_notes", kind="experience_notes", path=PUBLIC_NOTES.as_posix(),
                                media_type="application/json", json_schema=PublicNotes.model_json_schema(by_alias=True),
@@ -245,10 +315,16 @@ class Trace2ExpPlugin:
 
     def review(self, job: DiscoveryJob, workspace_path: str) -> ReviewResult:
         workspace = Path(workspace_path)
+        job_mode = _is_job_playbook_mode(job.spec)
         try:
-            prepared = {ref.path: ref.checksum for ref in job.artifacts if ref.producer_stage == "domain_prepare"}
-            for relative in (RAW, TRAJECTORY, OUTLINE):
-                if _checksum(resolve_workspace_path(workspace, relative)) != prepared.get(relative):
+            immutable = {
+                ref.path: ref.checksum
+                for ref in job.artifacts
+                if ref.producer_stage in ("domain_prepare", "domain_modeling")
+            }
+            checked_paths = (JOB_MANIFEST, PLAYBOOK_JSON, PLAYBOOK_MD) if job_mode else (RAW, TRAJECTORY, OUTLINE)
+            for relative in checked_paths:
+                if _checksum(resolve_workspace_path(workspace, relative)) != immutable.get(relative):
                     raise DeliveryError(f"Prepared WT evidence changed: {relative}")
             extraction = verify_delivery(workspace)
         except (ValueError, OSError) as exc:

@@ -6,7 +6,7 @@ from typing import Any
 
 from .llm import LLMClientProtocol, TokenUsage
 from .playbook import BulletTag, Playbook, ReflectionOutput
-from .prompts import (
+from .ace_prompts import (
     REFLECTOR_CHUNK_SYSTEM_PROMPT,
     REFLECTOR_SYSTEM_PROMPT,
     build_reflector_user_prompt,

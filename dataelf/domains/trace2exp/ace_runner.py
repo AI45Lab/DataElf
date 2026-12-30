@@ -1,4 +1,4 @@
-"""Single job_id offline ACE orchestrator supporting Mini-Batch parallelism, checkpoint/resume, and Playbook capacity governance."""
+"""Job-level offline ACE runner and DataElf DomainModeler adapter for trace2exp."""
 from __future__ import annotations
 
 import argparse
@@ -7,18 +7,20 @@ import hashlib
 import json
 import os
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from dataelf.integrations.wt_serving import (
-    TEST_SERVING_TABLE,
-    create_client,
-    mute_sdk,
-    sql_string_literal,
+from dataelf.discovery.artifacts import resolve_workspace_path
+from dataelf.discovery.contracts import (
+    ArtifactRef,
+    DiscoveryContext,
+    DiscoveryJob,
+    ModelingStageResult,
 )
 
-from .config import RsiConfig
+from . import source
+from .config import AceConfig, Trace2ExpConfig
 from .curator import Curator
 from .dedup import deduplicate_playbook, enforce_capacity
 from .llm import LLMClientProtocol, OpenAICompatibleClient, TokenUsage
@@ -26,29 +28,23 @@ from .playbook import Playbook, ReflectionOutput, SectionSpec
 from .reflector import Reflector
 from .transcript import CompressedTranscript, compress_transcript
 
-META_COLUMNS = [
-    "id",
-    "job_id",
-    "session_id",
-    "step_id",
-    "created_at",
-    "dataset_type",
-    "env_name",
-    "harness",
-    "agent_model",
-    "reward",
-    "is_terminal",
-    "is_truncated",
-    "is_session_completed",
-    "is_trainable",
-    "dataset",
-]
+
+JOB_MANIFEST = "raw/trace2exp/job_manifest.json"
+PLAYBOOK_JSON = "tables/trace2exp/playbook.json"
+PLAYBOOK_MD = "tables/trace2exp/playbook.md"
+ACE_METRICS = "tables/trace2exp/run_metrics.json"
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _checksum(path: Path) -> str:
+    with path.open("rb") as stream:
+        return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def load_dotenv_if_present(dotenv_path: Path | None = None) -> None:
@@ -63,226 +59,6 @@ def load_dotenv_if_present(dotenv_path: Path | None = None) -> None:
         key = k.strip()
         if key and key not in os.environ:
             os.environ[key] = v.strip().strip("'\"")
-
-
-def extract_task_key(dataset_raw: Any) -> str | None:
-    obj = dataset_raw
-    if isinstance(obj, str):
-        try:
-            obj = json.loads(obj)
-        except ValueError:
-            return None
-    if isinstance(obj, dict):
-        for key in ("task_id", "bundle_task", "instance_id", "question_id", "id"):
-            val = obj.get(key)
-            if val is not None and str(val).strip():
-                return str(val).strip().lower()
-    return None
-
-
-def dedup_by_session(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep Top-1 terminal/furthest snapshot per session_id."""
-    by_sess: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    orphan: list[dict[str, Any]] = []
-    for row in rows:
-        sid = row.get("session_id")
-        if not sid:
-            orphan.append(row)
-        else:
-            by_sess[str(sid)].append(row)
-
-    kept: list[dict[str, Any]] = []
-    for srows in by_sess.values():
-        srows.sort(
-            key=lambda r: (
-                1 if r.get("is_session_completed") else 0,
-                1 if r.get("is_terminal") else 0,
-                r.get("step_id") if isinstance(r.get("step_id"), int) else -1,
-                r.get("created_at") if isinstance(r.get("created_at"), int) else -1,
-            ),
-            reverse=True,
-        )
-        kept.append(srows[0])
-    kept.extend(orphan)
-    kept.sort(key=lambda r: (r.get("created_at") or 0, str(r.get("id") or "")))
-    return kept
-
-
-def select_and_order_rows(
-    rows: list[dict[str, Any]],
-    *,
-    limit: int | None,
-    balanced: bool,
-) -> list[dict[str, Any]]:
-    """Select up to `limit` rows with balanced pass/fail & mixed-task pairing, interleaved for ACE."""
-    if not rows:
-        return []
-    if not balanced and (limit is None or limit >= len(rows)):
-        return list(rows)
-    if not balanced and limit is not None:
-        return rows[:limit]
-
-    target = len(rows) if limit is None else min(limit, len(rows))
-    by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in rows:
-        tk = extract_task_key(r.get("dataset")) or str(r.get("id"))
-        by_task[tk].append(r)
-
-    mixed_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    pure_pass: list[dict[str, Any]] = []
-    pure_fail: list[dict[str, Any]] = []
-
-    for tk in sorted(by_task.keys()):
-        trows = by_task[tk]
-        passes = sorted(
-            [r for r in trows if (r.get("reward") or 0) > 0],
-            key=lambda r: r.get("step_id") or 999999,
-        )
-        fails = sorted(
-            [r for r in trows if (r.get("reward") or 0) <= 0],
-            key=lambda r: (1 if r.get("is_truncated") else 0, -(r.get("step_id") or 0)),
-        )
-        if passes and fails:
-            mixed_pairs.append((passes[0], fails[0]))
-        elif passes:
-            pure_pass.append(passes[0])
-        elif fails:
-            pure_fail.append(fails[0])
-
-    selected: list[dict[str, Any]] = []
-    used_ids: set[str] = set()
-    max_mixed_pairs = max(1, target // 4) if mixed_pairs else 0
-    for p_row, f_row in mixed_pairs[:max_mixed_pairs]:
-        if len(selected) + 2 <= target:
-            selected.append(p_row)
-            selected.append(f_row)
-            used_ids.add(str(p_row["id"]))
-            used_ids.add(str(f_row["id"]))
-
-    p_idx = 0
-    f_idx = 0
-    want_pass = True
-    while len(selected) < target and (p_idx < len(pure_pass) or f_idx < len(pure_fail)):
-        if want_pass and p_idx < len(pure_pass):
-            cand = pure_pass[p_idx]
-            p_idx += 1
-        elif not want_pass and f_idx < len(pure_fail):
-            cand = pure_fail[f_idx]
-            f_idx += 1
-        elif p_idx < len(pure_pass):
-            cand = pure_pass[p_idx]
-            p_idx += 1
-        else:
-            cand = pure_fail[f_idx]
-            f_idx += 1
-        if str(cand["id"]) not in used_ids:
-            selected.append(cand)
-            used_ids.add(str(cand["id"]))
-        want_pass = not want_pass
-
-    if len(selected) < target:
-        for r in rows:
-            if len(selected) >= target:
-                break
-            if str(r["id"]) not in used_ids:
-                selected.append(r)
-                used_ids.add(str(r["id"]))
-
-    return selected
-
-
-def fetch_job_metadata(
-    job_id: str,
-    *,
-    limit: int | None = 20,
-    balanced_sample: bool = True,
-    dedup_sessions: bool = True,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Fetch only lightweight metadata columns for a single job_id via shared wt_serving client."""
-    predicate = f"job_id = {sql_string_literal(job_id)}"
-    with mute_sdk():
-        client = create_client()
-        try:
-            meta_rows = client.query_data(
-                table=TEST_SERVING_TABLE,
-                filter_query=predicate,
-                limit=200_000,
-                columns=META_COLUMNS,
-                order_by=None,
-                ascending=True,
-                checkout_latest=True,
-                exclude_none=False,
-                deserialize_json=True,
-            )
-        finally:
-            client.close()
-
-    raw_count = len(meta_rows)
-    if dedup_sessions:
-        meta_rows = dedup_by_session(meta_rows)
-    dedup_count = len(meta_rows)
-    chosen_meta = select_and_order_rows(meta_rows, limit=limit, balanced=balanced_sample)
-    return chosen_meta, {
-        "raw_job_rows": raw_count,
-        "after_session_dedup": dedup_count,
-        "selected_for_ace": len(chosen_meta),
-    }
-
-
-def fetch_traces_for_ids(record_ids: list[str], *, chunk_size: int = 40) -> dict[str, Any]:
-    """Fetch chosen_trace only for the requested record_ids (on-demand per Mini-Batch)."""
-    if not record_ids:
-        return {}
-    traces_by_id: dict[str, Any] = {}
-    with mute_sdk():
-        client = create_client()
-        try:
-            for start in range(0, len(record_ids), chunk_size):
-                chunk = record_ids[start : start + chunk_size]
-                in_clause = ", ".join(sql_string_literal(rid) for rid in chunk)
-                trace_rows = client.query_data(
-                    table=TEST_SERVING_TABLE,
-                    filter_query=f"id IN ({in_clause})",
-                    limit=len(chunk) + 5,
-                    columns=["id", "chosen_trace"],
-                    order_by=None,
-                    ascending=True,
-                    checkout_latest=True,
-                    exclude_none=False,
-                    deserialize_json=True,
-                )
-                for tr in trace_rows:
-                    traces_by_id[str(tr["id"])] = tr.get("chosen_trace")
-        finally:
-            client.close()
-    return traces_by_id
-
-
-def fetch_job_trajectories(
-    job_id: str,
-    *,
-    limit: int | None = 20,
-    balanced_sample: bool = True,
-    dedup_sessions: bool = True,
-    fetch_batch_size: int = 40,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Convenience helper fetching metadata + chosen_trace for a single job_id."""
-    chosen_meta, stats = fetch_job_metadata(
-        job_id,
-        limit=limit,
-        balanced_sample=balanced_sample,
-        dedup_sessions=dedup_sessions,
-    )
-    traces_by_id = fetch_traces_for_ids(
-        [str(r["id"]) for r in chosen_meta],
-        chunk_size=fetch_batch_size,
-    )
-    enriched: list[dict[str, Any]] = []
-    for row in chosen_meta:
-        merged = dict(row)
-        merged["chosen_trace"] = traces_by_id.get(str(row["id"]))
-        enriched.append(merged)
-    return enriched, stats
 
 
 def _load_checkpoint(output_dir: Path, job_id: str) -> tuple[Playbook, dict[str, Any]] | None:
@@ -314,36 +90,49 @@ def _save_checkpoint(
 
 
 def run_offline_ace(
-    config: RsiConfig,
+    config: AceConfig,
     output_dir: Path,
     *,
     rows: list[dict[str, Any]] | None = None,
+    meta_rows_preloaded: list[dict[str, Any]] | None = None,
+    fetch_stats_preloaded: dict[str, int] | None = None,
     llm_client: LLMClientProtocol | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Run offline ACE over a single job_id with Mini-Batch parallelism, checkpoint/resume, and capacity cap."""
+    """Run offline ACE over a single job_id with Mini-Batch parallelism, KV-cache reuse, and resume."""
+    if not config.job_id:
+        raise ValueError("AceConfig.job_id is required to run offline ACE")
+
     t_start = time.monotonic()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Load metadata (or pre-supplied in-memory rows for tests)
+    # 1. Load metadata (or pre-supplied full in-memory rows for tests)
     stream_traces_from_db = rows is None
-    if rows is None:
+    if rows is not None:
+        meta_rows = list(rows)
+        fetch_stats = fetch_stats_preloaded or {
+            "raw_job_rows": len(meta_rows),
+            "after_session_dedup": len(meta_rows),
+            "selected_for_ace": len(meta_rows),
+        }
+        fetch_s = 0.0
+    elif meta_rows_preloaded is not None:
+        meta_rows = list(meta_rows_preloaded)
+        fetch_stats = fetch_stats_preloaded or {
+            "raw_job_rows": len(meta_rows),
+            "after_session_dedup": len(meta_rows),
+            "selected_for_ace": len(meta_rows),
+        }
+        fetch_s = 0.0
+    else:
         t_fetch0 = time.monotonic()
-        meta_rows, fetch_stats = fetch_job_metadata(
+        meta_rows, fetch_stats = source.fetch_job_metadata(
             config.job_id,
             limit=config.limit,
             balanced_sample=config.balanced_sample,
             dedup_sessions=config.dedup_sessions,
         )
         fetch_s = round(time.monotonic() - t_fetch0, 2)
-    else:
-        meta_rows = list(rows)
-        fetch_stats = {
-            "raw_job_rows": len(meta_rows),
-            "after_session_dedup": len(meta_rows),
-            "selected_for_ace": len(meta_rows),
-        }
-        fetch_s = 0.0
 
     # 2. Restore checkpoint if resume=True and matching checkpoint exists
     resumed_from_checkpoint = False
@@ -435,7 +224,7 @@ def run_offline_ace(
         pb_md: str,
     ) -> tuple[dict[str, Any], CompressedTranscript, ReflectionOutput | None, TokenUsage, float, str | None]:
         t0 = time.monotonic()
-        tk = extract_task_key(row.get("dataset"))
+        tk = source.extract_task_key(row.get("dataset"))
         transcript = compress_transcript(row, task_key=tk, config=config.transcript)
         try:
             ref, u_ref = reflector.reflect(transcript, pb_snapshot, playbook_markdown=pb_md)
@@ -460,7 +249,7 @@ def run_offline_ace(
                 if stream_traces_from_db:
                     t_bf0 = time.monotonic()
                     batch_ids = [str(r["id"]) for r in batch_meta]
-                    traces_map = fetch_traces_for_ids(batch_ids)
+                    traces_map = source.fetch_traces_for_ids(batch_ids)
                     fetch_s = round(fetch_s + (time.monotonic() - t_bf0), 2)
                     batch_rows = []
                     for r in batch_meta:
@@ -494,8 +283,6 @@ def run_offline_ace(
                         ref_results.append(_reflect_one(r, pb_snapshot, pb_md))
                     last_warmed_pb_hash = pb_md_hash
                 else:
-                    # Single-request KV-cache prefill warmup whenever the Playbook prefix changed,
-                    # preventing cold-prefill races across concurrent worker threads.
                     rest_rows = batch_rows
                     if config.kv_cache_warmup and pb_md_hash != last_warmed_pb_hash:
                         ref_results.append(_reflect_one(batch_rows[0], pb_snapshot, pb_md))
@@ -515,7 +302,7 @@ def run_offline_ace(
 
                 for row, transcript, ref, u_ref, ref_s, err_str in ref_results:
                     rid = str(row.get("id") or "unknown")
-                    tk = extract_task_key(row.get("dataset"))
+                    tk = source.extract_task_key(row.get("dataset"))
                     reward = row.get("reward")
                     outcome = "unscored" if reward is None else ("pass" if reward > 0 else "fail")
                     tier_counter[transcript.stats.tier_used] += 1
@@ -614,7 +401,6 @@ def run_offline_ace(
                             "error": f"Curator failed: {curate_err}",
                         })
 
-                # Periodic deduplication + Playbook capacity governance
                 dedup_merged_now = 0
                 pruned_now: list[str] = []
                 if config.dedup_every > 0 and completed_batches % config.dedup_every == 0:
@@ -633,21 +419,13 @@ def run_offline_ace(
 
                 batch_elapsed = round(time.monotonic() - t_batch0, 2)
 
-                # Polite AIMD adaptive concurrency: halve workers & cool down on any congestion/error
                 pop_cong = getattr(llm_client, "pop_congestion_events", None)
                 congestion_hits = int(pop_cong()) if callable(pop_cong) else 0
                 batch_failed = (len(batch_rows) - len(batch_ok_ids)) + (1 if curate_err else 0)
                 if congestion_hits > 0 or batch_failed > 0:
                     clean_streak = 0
                     throttle_events += 1
-                    new_workers = max(1, current_workers // 2)
-                    if verbose:
-                        print(
-                            f"  [throttle] congestion={congestion_hits} batch_failed={batch_failed}: "
-                            f"yielding workers {current_workers} -> {new_workers}",
-                            flush=True,
-                        )
-                    current_workers = new_workers
+                    current_workers = max(1, current_workers // 2)
                     if congestion_hits > 0:
                         time.sleep(10.0)
                 else:
@@ -655,18 +433,13 @@ def run_offline_ace(
                     if clean_streak >= 3 and current_workers < config.max_workers:
                         current_workers += 1
                         clean_streak = 0
-                        if verbose:
-                            print(
-                                f"  [ramp-up] 3 clean batches: gently raising workers -> {current_workers}/{config.max_workers}",
-                                flush=True,
-                            )
 
                 hist_entry = {
                     "batch": completed_batches,
                     "batch_size": len(batch_rows),
                     "succeeded_in_batch": len(batch_ok_ids) if curate_err is None else 0,
                     "record_ids": [str(r.get("id") or "") for r in batch_rows],
-                    "task_keys": [extract_task_key(r.get("dataset")) for r in batch_rows],
+                    "task_keys": [source.extract_task_key(r.get("dataset")) for r in batch_rows],
                     "elapsed_s": batch_elapsed,
                     "usage": {
                         "reflector_total": batch_ref_usage.to_dict(),
@@ -684,7 +457,6 @@ def run_offline_ace(
                 hist_f.write(json.dumps(hist_entry, ensure_ascii=False) + "\n")
                 hist_f.flush()
 
-                # Atomic checkpoint save after EVERY Mini-Batch
                 ckpt_state = {
                     "job_id": config.job_id,
                     "model": config.model,
@@ -719,7 +491,6 @@ def run_offline_ace(
                         flush=True,
                     )
 
-        # Final dedup + capacity enforcement pass
         final_dedup = deduplicate_playbook(playbook, cosine_threshold=config.dedup_threshold)
         dedup_merges += len(final_dedup.merged_pairs)
         final_prune = enforce_capacity(
@@ -732,7 +503,6 @@ def run_offline_ace(
         if owned_client is not None:
             owned_client.close()
 
-    # Persist final artifacts cleanly
     final_ckpt = {
         "job_id": config.job_id,
         "model": config.model,
@@ -801,8 +571,110 @@ def run_offline_ace(
     return metrics
 
 
+class AceJobModeler:
+    """DataElf DomainModeler executing full-job ACE before Pi Agent final curation & delivery."""
+
+    def __init__(
+        self,
+        settings: Trace2ExpConfig,
+        *,
+        llm_client: LLMClientProtocol | None = None,
+    ) -> None:
+        self.settings = settings
+        self._llm_client = llm_client
+
+    def run(self, job: DiscoveryJob, context: DiscoveryContext) -> ModelingStageResult:
+        del context
+        workspace = Path(job.workspace_path)
+        manifest_path = resolve_workspace_path(workspace, JOB_MANIFEST)
+        if not manifest_path.is_file():
+            return ModelingStageResult(
+                status="failed",
+                error_code="TRACE2EXP_MANIFEST_MISSING",
+                error_message=f"Missing prepared job manifest: {JOB_MANIFEST}",
+            )
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            wt_job_id = str(manifest.get("job_id") or job.spec.parameters.get("job_id") or "").strip()
+            if not wt_job_id:
+                raise ValueError("Missing job_id in prepared job manifest")
+            meta_rows = manifest.get("rows") or []
+            fetch_stats = manifest.get("fetch_stats") or {}
+
+            ace_cfg = self.settings.ace.model_copy(
+                update={
+                    "job_id": wt_job_id,
+                    "limit": job.spec.parameters.get("limit", self.settings.ace.limit),
+                    "balanced_sample": (
+                        self.settings.ace.balanced_sample
+                        if job.spec.parameters.get("balanced_sample") is None
+                        else bool(job.spec.parameters["balanced_sample"])
+                    ),
+                    "dedup_sessions": (
+                        self.settings.ace.dedup_sessions
+                        if job.spec.parameters.get("dedup_sessions") is None
+                        else bool(job.spec.parameters["dedup_sessions"])
+                    ),
+                }
+            )
+            out_dir = resolve_workspace_path(workspace, "tables/trace2exp")
+            # Support tests that inject pre-populated chosen_trace inside manifest rows
+            has_inline_traces = bool(meta_rows) and all("chosen_trace" in r for r in meta_rows)
+            metrics = run_offline_ace(
+                ace_cfg,
+                out_dir,
+                rows=meta_rows if has_inline_traces else None,
+                meta_rows_preloaded=None if has_inline_traces else meta_rows,
+                fetch_stats_preloaded=fetch_stats,
+                llm_client=self._llm_client,
+                verbose=False,
+            )
+            artifacts: list[ArtifactRef] = []
+            for relative, art_id, kind, media in (
+                (PLAYBOOK_JSON, "ace_playbook_json", "ace_playbook", "application/json"),
+                (PLAYBOOK_MD, "ace_playbook_md", "ace_playbook_markdown", "text/markdown"),
+                (ACE_METRICS, "ace_run_metrics", "ace_metrics", "application/json"),
+            ):
+                p = resolve_workspace_path(workspace, relative)
+                artifacts.append(
+                    ArtifactRef(
+                        artifact_id=art_id,
+                        kind=kind,
+                        path=relative,
+                        role="evidence",
+                        producer_stage="domain_modeling",
+                        media_type=media,
+                        checksum=_checksum(p),
+                        provenance={"wt_job_id": wt_job_id, "playbook_version": metrics["playbook_version"]},
+                    )
+                )
+            return ModelingStageResult(
+                status="completed",
+                artifacts=artifacts,
+                context={
+                    "mode": "job_playbook",
+                    "wt_job_id": wt_job_id,
+                    "active_bullets": metrics["active_bullets"],
+                    "processed_traces": metrics["processed_traces"],
+                },
+                metrics={
+                    "processed_traces": int(metrics["processed_traces"]),
+                    "failed_traces": int(metrics["failed_traces"]),
+                    "active_bullets": int(metrics["active_bullets"]),
+                    "deprecated_bullets": int(metrics["deprecated_bullets"]),
+                    "playbook_version": int(metrics["playbook_version"]),
+                },
+            )
+        except Exception as exc:
+            return ModelingStageResult(
+                status="failed",
+                error_code="TRACE2EXP_ACE_MODELING_FAILED",
+                error_message=f"ACE job modeling failed ({type(exc).__name__}: {exc})",
+            )
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run offline ACE RSI extraction on a single WT job_id.")
+    parser = argparse.ArgumentParser(description="Run offline ACE experience extraction on a single WT job_id.")
     parser.add_argument("--job-id", required=True, help="WT Serving job_id to process")
     parser.add_argument("--limit", type=int, default=20, help="Max trajectories to process (0 for all)")
     parser.add_argument("--output-dir", required=True, help="Directory to write playbook & audit artifacts")
@@ -810,8 +682,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-base-url", default=os.environ.get("OPENAI_BASE_URL", "https://token.pjlab.org.cn/v1"))
     parser.add_argument("--batch-size", type=int, default=8, help="Mini-Batch size (1 = sequential)")
     parser.add_argument("--max-workers", type=int, default=8, help="Parallel Reflector worker threads per Mini-Batch")
-    parser.add_argument("--no-kv-warmup", action="store_true", help="Disable single-request KV-cache prefill warmup on prefix change")
-    parser.add_argument("--snapshot-refresh-every", type=int, default=1, help="Refresh Reflector Playbook snapshot every N batches for higher KV-cache reuse")
+    parser.add_argument("--no-kv-warmup", action="store_true", help="Disable single-request KV-cache prefill warmup")
+    parser.add_argument("--snapshot-refresh-every", type=int, default=1, help="Refresh Reflector snapshot every N batches")
     parser.add_argument("--max-active-bullets", type=int, default=60, help="Global active Playbook cap")
     parser.add_argument("--max-bullets-per-section", type=int, default=25, help="Per-section active bullet cap")
     parser.add_argument("--max-ops-per-batch", type=int, default=8, help="Max Curator operations per Mini-Batch")
@@ -820,10 +692,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--timeout-s", type=float, default=180.0)
     parser.add_argument("--reasoning-effort", choices=["low", "medium", "high"], default=None)
-    parser.add_argument("--disable-thinking", action="store_true", help="Send thinking={type:disabled} for fast explicit-JSON reasoning")
-    parser.add_argument("--no-stream", action="store_true", help="Disable SSE streaming")
-    parser.add_argument("--no-balanced", action="store_true", help="Disable balanced pass/fail sampling")
-    parser.add_argument("--no-resume", action="store_true", help="Ignore existing checkpoint and start fresh")
+    parser.add_argument("--disable-thinking", action="store_true")
+    parser.add_argument("--no-stream", action="store_true")
+    parser.add_argument("--no-balanced", action="store_true")
+    parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--sections-json", default=None, help="Optional JSON file defining custom Playbook sections")
     parser.add_argument("--dotenv", default=".env", help="Optional .env file path")
     args = parser.parse_args(argv)
@@ -854,7 +726,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.sections_json:
         raw_secs = json.loads(Path(args.sections_json).read_text(encoding="utf-8"))
         cfg_kwargs["sections"] = [SectionSpec.model_validate(item) for item in raw_secs]
-    cfg = RsiConfig(**cfg_kwargs)
+    cfg = AceConfig(**cfg_kwargs)
     metrics = run_offline_ace(cfg, Path(args.output_dir), verbose=True)
     print(
         f"\nDONE: active_bullets={metrics['active_bullets']}/{cfg.max_active_bullets}, "

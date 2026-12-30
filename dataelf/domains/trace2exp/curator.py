@@ -11,7 +11,7 @@ from .playbook import (
     Playbook,
     ReflectionOutput,
 )
-from .prompts import (
+from .ace_prompts import (
     build_batch_curator_user_prompt,
     build_curator_system_prompt,
     build_curator_user_prompt,

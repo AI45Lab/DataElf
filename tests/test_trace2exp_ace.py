@@ -1,15 +1,15 @@
-"""Unit tests for dataelf.domains.trace2exp.rsi (Playbook, Transcript, Dedup, Offline Runner)."""
+"""Unit and end-to-end tests for dataelf.domains.trace2exp ACE job-level extraction."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
 from typing import Any
 
-from dataelf.domains.trace2exp.rsi.config import RsiConfig, TranscriptConfig
-from dataelf.domains.trace2exp.rsi.curator import _parse_curator
-from dataelf.domains.trace2exp.rsi.dedup import deduplicate_playbook, enforce_capacity, wilson_lower_bound
-from dataelf.domains.trace2exp.rsi.llm import TokenUsage, extract_json_object
-from dataelf.domains.trace2exp.rsi.playbook import (
+from dataelf.domains.trace2exp.config import AceConfig, TranscriptConfig
+from dataelf.domains.trace2exp.curator import _parse_curator
+from dataelf.domains.trace2exp.dedup import deduplicate_playbook, enforce_capacity, wilson_lower_bound
+from dataelf.domains.trace2exp.llm import TokenUsage, extract_json_object
+from dataelf.domains.trace2exp.playbook import (
     BulletTag,
     DeltaOperation,
     Playbook,
@@ -17,18 +17,18 @@ from dataelf.domains.trace2exp.rsi.playbook import (
     _trim_clean,
     resolve_json_pointer,
 )
-from dataelf.domains.trace2exp.rsi.prompts import (
+from dataelf.domains.trace2exp.ace_prompts import (
     build_batch_curator_user_prompt,
     build_curator_system_prompt,
     build_curator_user_prompt,
 )
-from dataelf.domains.trace2exp.rsi.runner import (
+from dataelf.domains.trace2exp.ace_runner import AceJobModeler, run_offline_ace
+from dataelf.domains.trace2exp.source import (
     dedup_by_session,
     extract_task_key,
-    run_offline_ace,
     select_and_order_rows,
 )
-from dataelf.domains.trace2exp.rsi.transcript import compress_transcript
+from dataelf.domains.trace2exp.transcript import compress_transcript
 
 
 def _make_sample_trace(n_repeat_bash: int = 2) -> list[dict[str, Any]]:
@@ -310,7 +310,7 @@ def test_run_offline_ace_end_to_end_with_mock_llm(tmp_path: Path) -> None:
             "chosen_trace": trace,
         },
     ]
-    cfg = RsiConfig(job_id="job-demo", limit=2, batch_size=1, max_workers=1, dedup_every=2)
+    cfg = AceConfig(job_id="job-demo", limit=2, batch_size=1, max_workers=1, dedup_every=2)
     metrics = run_offline_ace(cfg, tmp_path, rows=rows, llm_client=_FakeLLM(), verbose=False)
 
     assert metrics["processed_traces"] == 2
@@ -341,7 +341,7 @@ def test_custom_configurable_sections_and_quote_extraction() -> None:
             description="Core accounting and regulatory definitions",
         ),
     ]
-    cfg = RsiConfig(job_id="fin-job", sections=custom_secs)
+    cfg = AceConfig(job_id="fin-job", sections=custom_secs)
     pb = Playbook(job_id=cfg.job_id, sections=cfg.sections)
 
     sys_p = build_curator_system_prompt(pb.sections)
@@ -449,7 +449,7 @@ def test_minibatch_parallel_and_checkpoint_resume(tmp_path: Path) -> None:
 
     # Run 1: process first 2 rows as 1 Mini-Batch (2 parallel Reflector calls + 1 Batch Curator call)
     llm1 = _BatchFakeLLM()
-    cfg1 = RsiConfig(
+    cfg1 = AceConfig(
         job_id="job-batch",
         limit=4,
         batch_size=2,
@@ -515,7 +515,7 @@ def test_playbook_capacity_governance_prunes_harmful_and_enforces_caps() -> None
 
 
 def test_aimd_concurrency_backs_off_on_congestion(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("dataelf.domains.trace2exp.rsi.runner.time.sleep", lambda _: None)
+    monkeypatch.setattr("dataelf.domains.trace2exp.ace_runner.time.sleep", lambda _: None)
 
     class _CongestedLLM(_BatchFakeLLM):
         def __init__(self) -> None:
@@ -542,7 +542,7 @@ def test_aimd_concurrency_backs_off_on_congestion(tmp_path: Path, monkeypatch) -
         }
         for i in range(4)
     ]
-    cfg = RsiConfig(job_id="job-aimd", limit=4, batch_size=2, max_workers=8, resume=False)
+    cfg = AceConfig(job_id="job-aimd", limit=4, batch_size=2, max_workers=8, resume=False)
     metrics = run_offline_ace(cfg, tmp_path, rows=rows, llm_client=_CongestedLLM(), verbose=False)
     assert metrics["throttle_events"] == 1
     assert metrics["final_workers"] == 4  # halved from 8 -> 4 after batch 1 congestion
@@ -720,7 +720,7 @@ def test_kv_cache_stable_playbook_prefix_and_curator_layout(tmp_path: Path) -> N
         }
         for i in range(4)
     ]
-    cfg = RsiConfig(
+    cfg = AceConfig(
         job_id="job-kv-run",
         limit=4,
         batch_size=2,
@@ -733,3 +733,146 @@ def test_kv_cache_stable_playbook_prefix_and_curator_layout(tmp_path: Path) -> N
     assert len(seen_reflector_prefixes) == 4
     # All 4 Reflector calls across batch 1 and batch 2 shared the EXACT same prefix string!
     assert len(set(seen_reflector_prefixes)) == 1
+
+
+def test_full_job_playbook_end_to_end_with_ace_modeler_and_pi(tmp_path: Path, monkeypatch) -> None:
+    """Verify full DataElf workflow: prepare(wt_serving) -> AceJobModeler -> Pi Agent -> delivery -> review."""
+    import sys
+    import yaml
+    from dataelf.config import DataElfConfig, ExplorerConfig, PiConfig, RuntimeConfig
+    from dataelf.discovery.contracts import JobSpec
+    from dataelf.discovery.entry import run_job
+    from dataelf.domains.trace2exp import plugin as plugin_mod, source
+
+    trace = _make_sample_trace(n_repeat_bash=2)
+    meta_rows = [
+        {
+            "id": "rec-j1",
+            "job_id": "job-ace-e2e",
+            "session_id": "sess-j1",
+            "env_name": "harbor",
+            "harness": "claude-code",
+            "agent_model": "glm-5.3",
+            "reward": 10.0,
+            "step_id": 8,
+            "is_truncated": False,
+            "is_session_completed": True,
+            "dataset": json.dumps({"task_id": "task-1"}),
+        },
+        {
+            "id": "rec-j2",
+            "job_id": "job-ace-e2e",
+            "session_id": "sess-j2",
+            "env_name": "harbor",
+            "harness": "claude-code",
+            "agent_model": "glm-5.3",
+            "reward": 0.0,
+            "step_id": 20,
+            "is_truncated": True,
+            "is_session_completed": True,
+            "dataset": json.dumps({"task_id": "task-2"}),
+        },
+    ]
+
+    monkeypatch.setattr(
+        source,
+        "acquire_job_metadata",
+        lambda workspace, params, *, profile="test": (
+            meta_rows,
+            {"raw_job_rows": 2, "after_session_dedup": 2, "selected_for_ace": 2},
+        ),
+    )
+    monkeypatch.setattr(
+        source,
+        "fetch_traces_for_ids",
+        lambda record_ids, *, chunk_size=40: {rid: trace for rid in record_ids},
+    )
+
+    # Inject mock LLM into AceJobModeler created by Trace2ExpPlugin
+    orig_create_modeler = plugin_mod.Trace2ExpPlugin.create_modeler
+
+    def _patched_modeler(self, spec, cfg):
+        modeler = orig_create_modeler(self, spec, cfg)
+        if modeler is not None:
+            modeler._llm_client = _BatchFakeLLM()
+        return modeler
+
+    monkeypatch.setattr(plugin_mod.Trace2ExpPlugin, "create_modeler", _patched_modeler)
+
+    # Local Pi Agent test double that reads tables/trace2exp/playbook.json and delivers curated Chinese Extraction
+    binary = tmp_path / "test-pi-job"
+    binary.write_text(
+        f"""#!{sys.executable} -B
+import json, os
+from pathlib import Path
+from dataelf.domains.trace2exp.delivery import write_delivery
+
+ws = Path(os.environ["DATAELF_JOB_WORKSPACE"])
+pb = json.loads((ws / "tables/trace2exp/playbook.json").read_text(encoding="utf-8"))
+assert (ws / "raw/trace2exp/job_manifest.json").is_file()
+assert (ws / "tables/trace2exp/playbook.md").is_file()
+assert len(pb["bullets"]) >= 1
+bullet = pb["bullets"][0]
+ev = bullet["evidence"][0]
+extraction = {{
+    "status": "extracted",
+    "experiences": [
+        {{
+            "name": "inspect_headers_before_guessing",
+            "kind": "success_pattern",
+            "description": "探测路由前先检查响应头与状态码。",
+            "trigger": "面对未知后端接口路由时",
+            "content": "先通过最小 HTTP 请求检查响应头和状态码，再决定后续探测路径。",
+            "tags": ["http", "recon"],
+            "evidence": [
+                {{
+                    "record_id": ev["record_id"],
+                    "pointer": ev["pointers"][0],
+                    "quote": ev["quote"],
+                }}
+            ],
+            "note": {{
+                "title": "先看响应头再探测路由",
+                "coverText": "先发最小请求识别框架特征",
+                "category": "General",
+                "result": "避免盲目路径枚举。",
+                "steps": [
+                    {{"mention": "@Bash", "desc": "检查初始任务目标与响应特征。", "evidence_index": 0}}
+                ],
+            }},
+        }}
+    ],
+}}
+(ws / "results/extraction.json").write_text(json.dumps(extraction, ensure_ascii=False, indent=2), encoding="utf-8")
+write_delivery(ws)
+print(json.dumps({{"type": "agent_end"}}))
+""",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+
+    cfg = DataElfConfig(
+        runtime=RuntimeConfig(workspace_dir=tmp_path / "state", workspaces_dir=tmp_path / "jobs"),
+        explorer=ExplorerConfig(pi=PiConfig(binary=str(binary), log_mode="quiet", cwd=tmp_path)),
+        domains={"trace2exp": {"ace": {"batch_size": 2, "max_workers": 2, "dedup_every": 1}}},
+    )
+    spec = JobSpec(
+        domain="trace2exp",
+        objective="对整个 WT Job 提炼可复用的 Playbook 与中文经验卡片",
+        parameters={"job_id": "job-ace-e2e", "mode": "job_playbook"},
+    )
+    job = run_job(spec, cfg)
+    assert job.status == "completed", job.error_message
+
+    ws = Path(job.workspace_path)
+    assert (ws / "experience/exp-public-api.json").is_file()
+    assert (ws / "experience/playbook.json").is_file()
+    assert (ws / "experience/playbook.md").is_file()
+    assert (ws / "experience/harbor/inspect_headers_before_guessing/SKILL.md").is_file()
+    idx = yaml.safe_load((ws / "experience/index.yaml").read_text(encoding="utf-8"))
+    assert idx["stats"]["total_experiences"] == 1
+    assert idx["stats"]["playbook_active_bullets"] >= 1
+    # Compact workspace pruned temporary tables/trace2exp/playbook.json while preserving experience/playbook.json
+    assert not (ws / "tables/trace2exp/playbook.json").exists()
+    prompt = (ws / "prompts/discovery_prompt.md").read_text(encoding="utf-8")
+    assert "tables/trace2exp/playbook.json" in prompt
