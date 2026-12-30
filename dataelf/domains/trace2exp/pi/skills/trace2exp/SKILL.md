@@ -27,6 +27,13 @@ description: 从本次任务已采集的一条 WT 轨迹中，提取可回查的
   - `quote` 必须是目标字符串字段的**逐字连续原文子串**（不可改写、不可插入省略号），若目标为数字/布尔则须为其精确 JSON 字面量。
 - `note`：每条经验填写 `title`、`category`（成功做法 `General`、失败排查 `Debug`、观察复盘 `Insight`）、`coverText`、`result`（只写轨迹证实的局部结果）与 `steps`（至少 1 步）。每步 `mention` 必须匹配 `^@[^@\s]+$`（如 `@Bash`、`@Write`、`@agent`），`evidence_index` 为指向本条经验 `evidence` 数组的 0-based 整数下标。
 
+## 整 Job Playbook 终审模式（当工作区存在 `tables/trace2exp/playbook.json` 时）
+
+1. **直接基于 Playbook 终审**：`domain_modeling` 已通过 ACE 引擎完成整批 WT 轨迹的归因、去重与 Wilson 容量治理，生成 `tables/trace2exp/playbook.md` 与 `tables/trace2exp/playbook.json`。
+2. **全局精炼与中文卡片化**：通读活跃条目，合并潜在语义重叠、过滤低价值孤立规则，将精选经验改写为高质量中文 `results/extraction.json`（含 `note` 标题、封面摘要、分类、`steps` 与 `result`）。
+3. **证据逐字对齐**：每条 `evidence` 必须同时填写 `record_id`、`pointer` 与 `quote`，三者均须直接取自 `tables/trace2exp/playbook.json` 中已核验的 `evidence[]`（`quote` 须为对应原文 `quote` 的连续子串），切勿篡改 `raw/` 或 `tables/` 下任何文件。
+4. **导出校验**：写完 `results/extraction.json` 后同样执行 `"$DATAELF_PYTHON" -m dataelf.domains.trace2exp.delivery`，直至零报错通过。
+
 ## 写入与导出
 
 将符合任务 prompt 所附 Schema 的 JSON 写入 `results/extraction.json` 后，立即运行以下命令校验并生成 `experience/exp-public-api.json`、`experience/index.yaml` 与 `SKILL.md`；若校验报错，仅根据 stderr 提示修正 `results/extraction.json` 后重跑即可：

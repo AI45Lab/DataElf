@@ -1,1 +1,1 @@
-"""Extract reusable experience from one WT Serving trajectory."""
+"""Extract evidence-backed reusable experience from WT Serving trajectories and full jobs."""

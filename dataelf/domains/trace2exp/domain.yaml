@@ -5,6 +5,7 @@ plugin: dataelf.domains.trace2exp.plugin:create_plugin
 capabilities:
   - readonly_wt_acquisition
   - evidence_referenced_experience_extraction
+  - job_playbook_extraction
 workspace_dirs:
   - raw/trace2exp
   - tables/trace2exp
